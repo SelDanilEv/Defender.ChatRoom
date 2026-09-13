@@ -27,7 +27,10 @@ public class BroadcastService
             {
                 try
                 {
-                    await _messageService.SendMessageAsync(kvp.Value, message);
+                    await _connectionService.SendIfCurrentAsync(
+                        kvp.Key,
+                        kvp.Value,
+                        cancellationToken => _messageService.SendMessageAsync(kvp.Value, message, cancellationToken));
                 }
                 catch (Exception ex)
                 {

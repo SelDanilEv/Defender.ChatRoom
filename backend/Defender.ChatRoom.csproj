@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <Compile Remove="Defender.ChatRoom.Tests/**" />
+    <Content Remove="Defender.ChatRoom.Tests/**" />
   </ItemGroup>
 
 </Project>

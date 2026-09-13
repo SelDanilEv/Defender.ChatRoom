@@ -1,0 +1,548 @@
+import { signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { Router } from '@angular/router';
+import { TranslateService } from '@ngx-translate/core';
+import { merge, Subject } from 'rxjs';
+
+import { RoomComponent } from './room.component';
+import { AudioService } from '../services/audio.service';
+import { ClientIdService } from '../services/client-id.service';
+import { HealthMonitorService } from '../services/health-monitor.service';
+import { PeerConnectionService } from '../services/peer-connection.service';
+import { PeerOrchestratorService } from '../services/peer-orchestrator.service';
+import { RoomStateService } from '../services/room-state.service';
+import { SignalingHandlerService } from '../services/signaling-handler.service';
+import { WebSocketService } from '../services/websocket.service';
+
+describe('RoomComponent reconnect handling', () => {
+  let component: RoomComponent;
+  let messages$: Subject<Record<string, unknown>>;
+  let rejoinRequired$: Subject<void>;
+  let rawTrackEnded$: Subject<void>;
+  let terminalIssue$: Subject<string>;
+  let wsMock: any;
+  let audioMock: any;
+  let peerConnectionMock: any;
+  let realAudioService: AudioService;
+  let peerOrchestratorMock: any;
+  let signalingMock: any;
+  let roomStateMock: any;
+  let routerMock: jasmine.SpyObj<Router>;
+  let granted: ReturnType<typeof signal<boolean>>;
+  let localStream: MediaStream;
+  let localTrack: MediaStreamTrack;
+
+  beforeEach(() => {
+    messages$ = new Subject<Record<string, unknown>>();
+    rejoinRequired$ = new Subject<void>();
+    rawTrackEnded$ = new Subject<void>();
+    terminalIssue$ = new Subject<string>();
+    granted = signal(false);
+    localTrack = { readyState: 'live', onended: null } as unknown as MediaStreamTrack;
+    localStream = { getAudioTracks: () => [localTrack] } as unknown as MediaStream;
+
+    wsMock = jasmine.createSpyObj<any>('WebSocketService', [
+      'connect',
+      'sendMessage',
+      'disconnect',
+      'startHeartbeat',
+      'setupActivityTracking',
+      'acknowledgeRejoin',
+      'isConnected',
+      'getSocketGeneration',
+      'isSocketGenerationCurrent',
+    ]);
+    wsMock.isConnected.and.returnValue(true);
+    wsMock.getSocketGeneration.and.returnValue(1);
+    wsMock.isSocketGenerationCurrent.and.returnValue(true);
+    wsMock.messages$ = messages$.asObservable();
+    wsMock.rejoinRequired$ = rejoinRequired$.asObservable();
+    wsMock.terminalIssue$ = terminalIssue$.asObservable();
+
+    audioMock = jasmine.createSpyObj<any>('AudioService', [
+      'getLocalStream',
+      'getLocalAudioTrack',
+      'cleanup',
+      'requestMicrophoneAccess',
+      'toggleMute',
+      'setVolume',
+      'setMicLevel',
+      'resumeAudioContext',
+    ]);
+    audioMock.microphoneGranted$ = granted.asReadonly();
+    audioMock.microphoneTrackEnded$ = rawTrackEnded$.asObservable();
+    audioMock.errorMessage$ = signal('').asReadonly();
+    audioMock.isMuted$ = signal(false).asReadonly();
+    audioMock.volume$ = signal(100).asReadonly();
+    audioMock.micLevel$ = signal(100).asReadonly();
+    audioMock.getLocalStream.and.returnValue(localStream);
+    audioMock.getLocalAudioTrack.and.returnValue(localTrack);
+    audioMock.requestMicrophoneAccess.and.resolveTo(true);
+    audioMock.resumeAudioContext.and.resolveTo();
+
+    peerConnectionMock = jasmine.createSpyObj<any>('PeerConnectionService', [
+      'cleanup',
+      'updateVolume',
+      'resumeRemoteAudio',
+      'getParticipants',
+    ]);
+    peerConnectionMock.participants$ = signal([]).asReadonly();
+    peerConnectionMock.getParticipants.and.returnValue([]);
+    peerConnectionMock.resumeRemoteAudio.and.resolveTo();
+
+    realAudioService = new AudioService(peerConnectionMock);
+    audioMock.microphoneTrackEnded$ = merge(
+      rawTrackEnded$.asObservable(),
+      realAudioService.microphoneTrackEnded$
+    );
+
+    peerOrchestratorMock = jasmine.createSpyObj<any>(
+      'PeerOrchestratorService',
+      ['reset', 'processPendingPeers', 'createPeer']
+    );
+    (peerOrchestratorMock.createPeer as jasmine.Spy).and.resolveTo(true);
+
+    signalingMock = jasmine.createSpyObj<any>(
+      'SignalingHandlerService',
+      ['handleMessage', 'sendJoin', 'sendJoinResponse']
+    );
+    (signalingMock.handleMessage as jasmine.Spy).and.resolveTo({ action: 'none' });
+    (signalingMock.sendJoinResponse as jasmine.Spy).and.resolveTo(true);
+
+    let displayName = '';
+    let passphrase = '';
+    let selfId = '';
+    let awaitingChallenge = false;
+    roomStateMock = jasmine.createSpyObj<any>('RoomStateService', [
+      'initialize',
+      'getDisplayName',
+      'getPassphrase',
+      'getSelfId',
+      'setSelfId',
+      'setPendingChallenge',
+      'getAwaitingChallenge',
+      'getPendingChallenge',
+      'setAwaitingChallenge',
+      'getIsLeaving',
+      'setIsLeaving',
+      'getErrorMessage',
+    ]);
+    roomStateMock.initialize.and.callFake((name: string, secret: string) => {
+      displayName = name;
+      passphrase = secret;
+    });
+    roomStateMock.getDisplayName.and.callFake(() => displayName);
+    roomStateMock.getPassphrase.and.callFake(() => passphrase);
+    roomStateMock.getSelfId.and.callFake(() => selfId);
+    roomStateMock.setSelfId.and.callFake((id: string) => { selfId = id; });
+    roomStateMock.getAwaitingChallenge.and.callFake(() => awaitingChallenge);
+    roomStateMock.setAwaitingChallenge.and.callFake((value: boolean) => { awaitingChallenge = value; });
+    roomStateMock.getIsLeaving.and.returnValue(false);
+    roomStateMock.getErrorMessage.and.returnValue('');
+
+    const healthMonitorMock = jasmine.createSpyObj<any>('HealthMonitorService', [
+      'startMonitoring',
+      'stopMonitoring',
+    ]);
+    healthMonitorMock.localIssue = signal<string | null>(null).asReadonly();
+
+    routerMock = jasmine.createSpyObj<Router>('Router', ['navigate']);
+
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: Router, useValue: routerMock },
+        { provide: TranslateService, useValue: { instant: (key: string) => key } },
+        { provide: ClientIdService, useValue: { getClientId: () => 'client-1' } },
+        { provide: PeerOrchestratorService, useValue: peerOrchestratorMock },
+        { provide: SignalingHandlerService, useValue: signalingMock },
+        { provide: WebSocketService, useValue: wsMock },
+        { provide: AudioService, useValue: audioMock },
+        { provide: PeerConnectionService, useValue: peerConnectionMock },
+        { provide: RoomStateService, useValue: roomStateMock },
+        { provide: HealthMonitorService, useValue: healthMonitorMock },
+      ],
+    });
+
+    history.replaceState({ displayName: 'Alice', passphrase: '' }, '');
+    component = TestBed.runInInjectionContext(() => new RoomComponent());
+    component.ngOnInit();
+    granted.set(true);
+    TestBed.tick();
+  });
+
+  afterEach(() => {
+    component.ngOnDestroy();
+    realAudioService.cleanup();
+  });
+
+  it('reconnectRequired_CleansPeersAndResendsJoinWithoutCleaningAudio', () => {
+    peerConnectionMock.cleanup.calls.reset();
+    peerOrchestratorMock.reset.calls.reset();
+    signalingMock.sendJoin.calls.reset();
+
+    rejoinRequired$.next();
+
+    expect(peerConnectionMock.cleanup).toHaveBeenCalledTimes(1);
+    expect(peerOrchestratorMock.reset).toHaveBeenCalledTimes(1);
+    expect(signalingMock.sendJoin).toHaveBeenCalledWith('Alice', false);
+    expect(audioMock.cleanup).not.toHaveBeenCalled();
+    expect(audioMock.getLocalStream()).toBe(localStream);
+  });
+
+  it('reconnectBeforeInitialJoin_WaitsForMicrophoneAndJoinsOnceAfterGrant', async () => {
+    (component as any).joinHandled = false;
+    (component as any).joinSent = false;
+    (component as any).hasDroppedFromCall = false;
+    audioMock.getLocalStream.and.returnValue(undefined);
+    granted.set(false);
+    signalingMock.sendJoin.calls.reset();
+    audioMock.cleanup.calls.reset();
+    routerMock.navigate.calls.reset();
+
+    rejoinRequired$.next();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(audioMock.cleanup).not.toHaveBeenCalled();
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+
+    audioMock.getLocalStream.and.returnValue(localStream);
+    granted.set(true);
+    TestBed.tick();
+    await Promise.resolve();
+
+    expect(signalingMock.sendJoin).toHaveBeenCalledTimes(1);
+  });
+
+  it('initialJoin_RequiresGrantedStatusEvenWhenStreamAlreadyExists', async () => {
+    (component as any).joinHandled = false;
+    (component as any).joinSent = false;
+    (component as any).isProcessingJoin = false;
+    signalingMock.sendJoin.calls.reset();
+    audioMock.microphoneGranted$ = (() => 'requesting') as any;
+
+    granted.set(false);
+    TestBed.tick();
+    await Promise.resolve();
+
+    expect(audioMock.getLocalStream()).toBe(localStream);
+    expect(signalingMock.sendJoin).not.toHaveBeenCalled();
+
+    rejoinRequired$.next();
+
+    expect(signalingMock.sendJoin).not.toHaveBeenCalled();
+  });
+
+  it('cleanup_DoesNotReenterTrackEndedDropHandler', async () => {
+    audioMock.cleanup.and.callFake(() => localTrack.onended?.(new Event('ended')));
+    routerMock.navigate.calls.reset();
+
+    (component as any).cleanup();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+  });
+
+  it('rawMicrophoneTrackEnded_DropsUserWithoutProcessedTrackStopEvent', async () => {
+    routerMock.navigate.calls.reset();
+    (component as any).hasDroppedFromCall = false;
+
+    rawTrackEnded$.next();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(routerMock.navigate).toHaveBeenCalledWith(
+      ['/'],
+      { state: { message: 'room.micTrackEnded' } }
+    );
+  });
+
+  it('rawAudioServiceEvent_DropsRoomExactlyOnceWithoutProcessedStopReentry', async () => {
+    type ScriptedTrack = {
+      readyState: MediaStreamTrackState;
+      onended: ((event: Event) => void) | null;
+      stop: jasmine.Spy;
+    };
+    const rawTrack: ScriptedTrack = {
+      readyState: 'live' as MediaStreamTrackState,
+      onended: null,
+      stop: jasmine.createSpy('raw.stop').and.callFake(() => {
+        rawTrack.readyState = 'ended';
+        rawTrack.onended?.(new Event('ended'));
+      }),
+    };
+    const processedTrack: ScriptedTrack = {
+      readyState: 'live' as MediaStreamTrackState,
+      onended: null,
+      stop: jasmine.createSpy('processed.stop').and.callFake(() => {
+        processedTrack.readyState = 'ended';
+        processedTrack.onended?.(new Event('ended'));
+      }),
+    };
+    audioMock.getLocalAudioTrack.and.returnValue(processedTrack as unknown as MediaStreamTrack);
+    (component as any).setupLocalTrackMonitoring();
+    const dropCurrentUser = spyOn<any>(component, 'dropCurrentUser').and.resolveTo();
+    const rawTrackEndedHandler = () => (realAudioService as any).handleRawCaptureTrackEnded(rawTrack);
+    (realAudioService as any).rawCaptureTrack = rawTrack;
+    (realAudioService as any).localAudioTrack = processedTrack;
+    (realAudioService as any).rawTrackEndedHandler = rawTrackEndedHandler;
+    rawTrack.onended = rawTrackEndedHandler;
+
+    rawTrack.onended(new Event('ended'));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(dropCurrentUser).toHaveBeenCalledTimes(1);
+    expect(processedTrack.onended).toBeNull();
+  });
+
+  it('passphraseChallenge_WaitsForMicrophoneBeforeJoinResponse', async () => {
+    roomStateMock.getPassphrase.and.returnValue('secret');
+    roomStateMock.getPendingChallenge.and.returnValue('fresh-challenge');
+    roomStateMock.getAwaitingChallenge.and.returnValue(true);
+    audioMock.getLocalStream.and.returnValue(undefined);
+    granted.set(false);
+    (component as any).isProcessingJoin = false;
+    (component as any).joinSent = false;
+    signalingMock.sendJoinResponse.calls.reset();
+
+    messages$.next({ type: 'challenge', challenge: 'fresh-challenge' });
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signalingMock.sendJoinResponse).not.toHaveBeenCalled();
+
+    audioMock.getLocalStream.and.returnValue(localStream);
+    granted.set(true);
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signalingMock.sendJoinResponse).toHaveBeenCalledTimes(1);
+  });
+
+  it('joinedMessage_AcknowledgesRejoinAndRebuildsParticipants', async () => {
+    rejoinRequired$.next();
+    peerOrchestratorMock.processPendingPeers.calls.reset();
+    wsMock.acknowledgeRejoin.calls.reset();
+
+    messages$.next({
+      type: 'joined',
+      selfId: 'client-1',
+      participants: [{ id: 'client-1', name: 'Alice', muted: false }],
+    });
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(wsMock.acknowledgeRejoin).toHaveBeenCalledTimes(1);
+    expect(peerOrchestratorMock.processPendingPeers).toHaveBeenCalledTimes(1);
+  });
+
+  it('passphraseReconnect_WaitsForServerChallengeThenUsesRetainedPassphrase', async () => {
+    roomStateMock.getPassphrase.and.returnValue('secret');
+    roomStateMock.getAwaitingChallenge.and.returnValue(false);
+    roomStateMock.getPendingChallenge.and.returnValue('fresh-challenge');
+    signalingMock.sendJoin.calls.reset();
+
+    rejoinRequired$.next();
+
+    expect(signalingMock.sendJoin).not.toHaveBeenCalled();
+
+    messages$.next({ type: 'challenge', challenge: 'fresh-challenge' });
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signalingMock.sendJoinResponse).toHaveBeenCalledWith(
+      'Alice',
+      false,
+      'secret',
+      'fresh-challenge',
+      jasmine.any(Function)
+    );
+    expect(audioMock.cleanup).not.toHaveBeenCalled();
+    expect(wsMock.disconnect).not.toHaveBeenCalled();
+  });
+
+  it('staleChallengeResponse_DoesNotClearFreshChallengeState', async () => {
+    let resolveResponse!: () => void;
+    let isSessionCurrent!: () => boolean;
+    roomStateMock.getPassphrase.and.returnValue('secret');
+    (signalingMock.sendJoinResponse as jasmine.Spy).and.callFake((
+      _name: string,
+      _muted: boolean,
+      _passphrase: string,
+      _challenge: string,
+      current: () => boolean
+    ) => {
+      isSessionCurrent = current;
+      return new Promise<boolean>(resolve => {
+        resolveResponse = () => resolve(isSessionCurrent());
+      })
+    });
+    roomStateMock.setPendingChallenge.calls.reset();
+    roomStateMock.setAwaitingChallenge.calls.reset();
+
+    messages$.next({ type: 'challenge', challenge: 'fresh-challenge' });
+    TestBed.tick();
+    await Promise.resolve();
+    wsMock.isSocketGenerationCurrent.and.returnValue(false);
+
+    resolveResponse();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(roomStateMock.setPendingChallenge).not.toHaveBeenCalled();
+    expect(roomStateMock.setAwaitingChallenge).not.toHaveBeenCalled();
+  });
+
+  it('overlappingChallengeResponses_FenceStaleCompletionByRoomGeneration', async () => {
+    type PendingResponse = { resolve: () => void };
+    const pendingResponses: PendingResponse[] = [];
+    let sentResponses = 0;
+    roomStateMock.getPassphrase.and.returnValue('secret');
+    wsMock.getSocketGeneration.and.returnValue(1);
+    wsMock.isSocketGenerationCurrent.and.returnValue(true);
+    (signalingMock.sendJoinResponse as jasmine.Spy).and.callFake((
+      _name: string,
+      _muted: boolean,
+      _passphrase: string,
+      _challenge: string,
+      isSessionCurrent: () => boolean
+    ) => new Promise<boolean>(resolve => {
+      pendingResponses.push({
+        resolve: () => {
+          const shouldSend = isSessionCurrent();
+          if (shouldSend) sentResponses++;
+          resolve(shouldSend);
+        },
+      });
+    }));
+
+    (component as any).joinSent = false;
+    (component as any).isProcessingJoin = false;
+    (component as any).isSubmittingChallenge = false;
+    const staleResponse = (component as any).respondToChallenge('stale-challenge') as Promise<void>;
+    await Promise.resolve();
+    expect(pendingResponses).toHaveSize(1);
+
+    rejoinRequired$.next();
+    const freshResponse = (component as any).respondToChallenge('fresh-challenge') as Promise<void>;
+    await Promise.resolve();
+    expect(pendingResponses).toHaveSize(2);
+    expect((component as any).isSubmittingChallenge).toBeTrue();
+    expect((component as any).isProcessingJoin).toBeTrue();
+
+    pendingResponses[0].resolve();
+    await staleResponse;
+
+    expect(sentResponses).toBe(0);
+    expect((component as any).isSubmittingChallenge).toBeTrue();
+    expect((component as any).isProcessingJoin).toBeTrue();
+    expect((component as any).joinSent).toBeFalse();
+
+    pendingResponses[1].resolve();
+    await freshResponse;
+
+    expect(sentResponses).toBe(1);
+    expect((component as any).isSubmittingChallenge).toBeFalse();
+    expect((component as any).isProcessingJoin).toBeFalse();
+  });
+
+  it('rawDrop_InvalidatesChallengeBeforeDelayedResponseCompletes', async () => {
+    const pendingResponses: Array<() => void> = [];
+    let sentResponses = 0;
+    roomStateMock.getPassphrase.and.returnValue('secret');
+    roomStateMock.setSelfId('client-1');
+    (component as any).joinSent = false;
+    (component as any).isProcessingJoin = false;
+    (component as any).isSubmittingChallenge = false;
+    (component as any).hasDroppedFromCall = false;
+    (signalingMock.sendJoinResponse as jasmine.Spy).and.callFake((
+      _name: string,
+      _muted: boolean,
+      _passphrase: string,
+      _challenge: string,
+      isSessionCurrent: () => boolean
+    ) => new Promise<boolean>(resolve => {
+      pendingResponses.push(() => {
+        const shouldSend = isSessionCurrent();
+        if (shouldSend) sentResponses++;
+        resolve(shouldSend);
+      });
+    }));
+
+    const staleResponse = (component as any).respondToChallenge('raw-challenge') as Promise<void>;
+    await Promise.resolve();
+    expect(pendingResponses).toHaveSize(1);
+
+    rawTrackEnded$.next();
+    (component as any).isSubmittingChallenge = true;
+    (component as any).isProcessingJoin = true;
+    pendingResponses[0]();
+    await staleResponse;
+
+    expect(sentResponses).toBe(0);
+    expect((component as any).isSubmittingChallenge).toBeTrue();
+    expect((component as any).isProcessingJoin).toBeTrue();
+    expect((component as any).joinSent).toBeFalse();
+
+    await new Promise(resolve => setTimeout(resolve, 120));
+  });
+
+  it('terminalDrop_InvalidatesChallengeBeforeDelayedResponseCompletes', async () => {
+    const pendingResponses: Array<() => void> = [];
+    let sentResponses = 0;
+    roomStateMock.getPassphrase.and.returnValue('secret');
+    roomStateMock.setSelfId('client-1');
+    (component as any).joinSent = false;
+    (component as any).isProcessingJoin = false;
+    (component as any).isSubmittingChallenge = false;
+    (component as any).hasDroppedFromCall = false;
+    (signalingMock.sendJoinResponse as jasmine.Spy).and.callFake((
+      _name: string,
+      _muted: boolean,
+      _passphrase: string,
+      _challenge: string,
+      isSessionCurrent: () => boolean
+    ) => new Promise<boolean>(resolve => {
+      pendingResponses.push(() => {
+        const shouldSend = isSessionCurrent();
+        if (shouldSend) sentResponses++;
+        resolve(shouldSend);
+      });
+    }));
+
+    const staleResponse = (component as any).respondToChallenge('terminal-challenge') as Promise<void>;
+    await Promise.resolve();
+    expect(pendingResponses).toHaveSize(1);
+
+    terminalIssue$.next('room.failedToReconnect');
+    (component as any).isSubmittingChallenge = true;
+    (component as any).isProcessingJoin = true;
+    pendingResponses[0]();
+    await staleResponse;
+
+    expect(sentResponses).toBe(0);
+    expect((component as any).isSubmittingChallenge).toBeTrue();
+    expect((component as any).isProcessingJoin).toBeTrue();
+    expect((component as any).joinSent).toBeFalse();
+
+    await new Promise(resolve => setTimeout(resolve, 120));
+  });
+
+  it('terminalIssue_DropsUserOnlyAfterReconnectExhaustion', async () => {
+    terminalIssue$.next('room.failedToReconnect');
+    await Promise.resolve();
+
+    expect(wsMock.disconnect).toHaveBeenCalled();
+    expect(audioMock.cleanup).toHaveBeenCalled();
+    expect(routerMock.navigate).toHaveBeenCalledWith(
+      ['/'],
+      { state: { message: 'room.failedToReconnect' } }
+    );
+  });
+});

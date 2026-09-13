@@ -7,6 +7,21 @@ namespace Defender.ChatRoom.Services;
 
 public class WebSocketHandlerService
 {
+    private const int MaxMessageBytes = 64 * 1024;
+    private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+    private enum ReceivedWebSocketMessageKind
+    {
+        Text,
+        Close,
+        Binary,
+        TooLarge
+    }
+
+    private readonly record struct ReceivedWebSocketMessage(
+        ReceivedWebSocketMessageKind Kind,
+        string? Text = null);
+
     private readonly SignalingService _signalingService;
     private readonly RoomService _roomService;
     private readonly WebSocketConnectionService _connectionService;
@@ -32,10 +47,10 @@ public class WebSocketHandlerService
         Console.WriteLine($"[{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC] Starting WebSocket handler - ClientId: {connectionId}, State: {ws.State}, PingInterval: {Math.Min(_roomOptions.HeartbeatSeconds, 60)}s");
         
         var buffer = new byte[4096];
-        var cts = new CancellationTokenSource();
+        using var cts = new CancellationTokenSource();
         var pingInterval = TimeSpan.FromSeconds(Math.Min(_roomOptions.HeartbeatSeconds, 60));
 
-        _ = Task.Run(async () =>
+        var heartbeatTask = Task.Run(async () =>
         {
             while (ws.State == WebSocketState.Open && !cts.Token.IsCancellationRequested)
             {
@@ -45,12 +60,7 @@ public class WebSocketHandlerService
                     
                     if (ws.State == WebSocketState.Open)
                     {
-                        var pingBytes = Encoding.UTF8.GetBytes("ping");
-                        await ws.SendAsync(
-                            new ArraySegment<byte>(pingBytes),
-                            WebSocketMessageType.Text,
-                            true,
-                            cts.Token);
+                        await _messageService.SendRawAsync(ws, "ping", cts.Token);
                     }
                     
                     var participant = _roomService.GetParticipant(connectionId);
@@ -59,11 +69,15 @@ public class WebSocketHandlerService
                         var elapsed = DateTime.UtcNow - participant.LastSeen;
                         if (elapsed.TotalMinutes >= _roomOptions.InactivityMinutes)
                         {
-                            _ = Task.Run(async () =>
-                            {
-                                await _messageService.SendMessageAsync(ws, new { type = "kicked", reason = "inactivity" });
-                                await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Inactivity", CancellationToken.None);
-                            });
+                            using var inactivityCancellation = _messageService.CreateBoundedCancellationTokenSource(cts.Token);
+                            await _messageService.SendMessageAsync(
+                                ws,
+                                new { type = "kicked", reason = "inactivity" },
+                                inactivityCancellation.Token);
+                            await ws.CloseAsync(
+                                WebSocketCloseStatus.NormalClosure,
+                                "Inactivity",
+                                inactivityCancellation.Token);
                             return;
                         }
                     }
@@ -84,27 +98,44 @@ public class WebSocketHandlerService
         {
             while (ws.State == WebSocketState.Open)
             {
-                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), cts.Token);
-                
-                if (result.MessageType == WebSocketMessageType.Close)
+                var receivedMessage = await ReceiveMessageAsync(ws, buffer, cts.Token);
+
+                if (receivedMessage.Kind == ReceivedWebSocketMessageKind.Close)
                 {
-                    Console.WriteLine($"[{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC] WebSocket close received - ClientId: {connectionId}, CloseStatus: {result.CloseStatus}, CloseStatusDescription: {result.CloseStatusDescription}");
+                    Console.WriteLine($"[{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC] WebSocket close received - ClientId: {connectionId}");
                     break;
                 }
 
-                if (result.MessageType == WebSocketMessageType.Text)
+                if (receivedMessage.Kind == ReceivedWebSocketMessageKind.TooLarge)
                 {
-                    _roomService.UpdateLastSeen(connectionId);
-                    
-                    var message = Encoding.UTF8.GetString(buffer, 0, result.Count);
-                    
-                    if (message == "pong")
-                    {
-                        continue;
-                    }
-                    
-                    await _signalingService.ProcessMessageAsync(connectionId, ws, message);
+                    Console.WriteLine($"[{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC] WebSocket message too large - ClientId: {connectionId}");
+                    break;
                 }
+
+                if (receivedMessage.Kind == ReceivedWebSocketMessageKind.Binary)
+                {
+                    await _messageService.SendMessageAsync(ws, new
+                    {
+                        type = "error",
+                        message = "Binary messages are not supported"
+                    });
+                    continue;
+                }
+
+                if (!_connectionService.ExecuteIfCurrent(
+                    connectionId,
+                    ws,
+                    () => _roomService.UpdateLastSeen(connectionId)))
+                {
+                    break;
+                }
+
+                if (receivedMessage.Text == "pong")
+                {
+                    continue;
+                }
+
+                await _signalingService.ProcessMessageAsync(connectionId, ws, receivedMessage.Text!);
             }
         }
         catch (OperationCanceledException)
@@ -118,24 +149,98 @@ public class WebSocketHandlerService
         finally
         {
             cts.Cancel();
+            try
+            {
+                await heartbeatTask;
+            }
+            catch (OperationCanceledException)
+            {
+            }
             Console.WriteLine($"[{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC] WebSocket handler ended - ClientId: {connectionId}, FinalState: {ws.State}");
         }
     }
 
-    public void CleanupConnection(string connectionId)
+    private async Task<ReceivedWebSocketMessage> ReceiveMessageAsync(
+        WebSocket ws,
+        byte[] transportBuffer,
+        CancellationToken cancellationToken)
     {
-        var participant = _roomService.GetParticipant(connectionId);
-        if (participant != null)
+        using var messageBuffer = new MemoryStream();
+
+        while (true)
         {
-            Console.WriteLine($"Cleaning up connection for {participant.Name} (ID: {connectionId})");
-            _roomService.RemoveParticipant(connectionId);
-            _signalingService.BroadcastParticipantLeft(connectionId, participant.Name, "disconnect");
+            var result = await ws.ReceiveAsync(new ArraySegment<byte>(transportBuffer), cancellationToken);
+
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                return new ReceivedWebSocketMessage(ReceivedWebSocketMessageKind.Close);
+            }
+
+            if (result.MessageType == WebSocketMessageType.Binary)
+            {
+                while (!result.EndOfMessage)
+                {
+                    result = await ws.ReceiveAsync(new ArraySegment<byte>(transportBuffer), cancellationToken);
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        return new ReceivedWebSocketMessage(ReceivedWebSocketMessageKind.Close);
+                    }
+                }
+
+                return new ReceivedWebSocketMessage(ReceivedWebSocketMessageKind.Binary);
+            }
+
+            if (result.Count > MaxMessageBytes - messageBuffer.Length)
+            {
+                using var closeCancellation = _messageService.CreateBoundedCancellationTokenSource(cancellationToken);
+                try
+                {
+                    await ws.CloseAsync(
+                        WebSocketCloseStatus.MessageTooBig,
+                        "Message exceeds the maximum allowed size",
+                        closeCancellation.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                return new ReceivedWebSocketMessage(ReceivedWebSocketMessageKind.TooLarge);
+            }
+
+            messageBuffer.Write(transportBuffer, 0, result.Count);
+
+            if (result.EndOfMessage)
+            {
+                var messageBytes = messageBuffer.ToArray();
+                return new ReceivedWebSocketMessage(
+                    ReceivedWebSocketMessageKind.Text,
+                    StrictUtf8.GetString(messageBytes));
+            }
         }
-        else
+    }
+
+    public void CleanupConnection(string connectionId, WebSocket ws)
+    {
+        var removed = _connectionService.RemoveConnection(connectionId, ws, () =>
         {
-            Console.WriteLine($"Cleaning up connection for ID: {connectionId} (participant already removed)");
+            var participant = _roomService.GetParticipant(connectionId);
+            if (participant != null)
+            {
+                Console.WriteLine($"Cleaning up connection for {participant.Name} (ID: {connectionId})");
+                _roomService.RemoveParticipant(connectionId);
+                _signalingService.BroadcastParticipantLeft(connectionId, participant.Name, "disconnect");
+            }
+            else
+            {
+                Console.WriteLine($"Cleaning up connection for ID: {connectionId} (participant already removed)");
+            }
+        });
+
+        if (!removed)
+        {
+            Console.WriteLine($"Skipped cleanup for superseded socket - ClientId: {connectionId}");
+            return;
         }
-        _connectionService.RemoveConnection(connectionId);
+
         Console.WriteLine($"Connection {connectionId} removed from connection service");
     }
 }

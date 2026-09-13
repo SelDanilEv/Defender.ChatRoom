@@ -14,6 +14,7 @@ describe('SignalingHandlerService', () => {
   let peerConnectionMock: jasmine.SpyObj<PeerConnectionService>;
   let roomStateMock: jasmine.SpyObj<RoomStateService>;
   let audioMock: AudioService;
+  let cryptoMock: jasmine.SpyObj<CryptoService>;
 
   beforeEach(() => {
     wsMock = jasmine.createSpyObj<WebSocketService>('WebSocketService', [
@@ -47,7 +48,7 @@ describe('SignalingHandlerService', () => {
       microphoneGranted$: (() => true) as AudioService['microphoneGranted$'],
     } as AudioService;
 
-    const cryptoMock = jasmine.createSpyObj<CryptoService>('CryptoService', ['sha256']);
+    cryptoMock = jasmine.createSpyObj<CryptoService>('CryptoService', ['sha256']);
     cryptoMock.sha256.and.resolveTo('hash');
 
     TestBed.configureTestingModule({
@@ -168,5 +169,28 @@ describe('SignalingHandlerService', () => {
       '{"type":"answer","sdp":"v=0"}'
     );
     expect(peerConnectionMock.handleIce).toHaveBeenCalledWith('remote-2', '{"candidate":"abc"}');
+  });
+
+  it('delayedChallengeResponse_DoesNotSendAfterSessionChanges', async () => {
+    let resolveResponseHash!: (value: string) => void;
+    cryptoMock.sha256.and.callFake(input => {
+      if (input === 'secret') return Promise.resolve('passphrase-hash');
+      return new Promise<string>(resolve => {
+        resolveResponseHash = resolve;
+      });
+    });
+
+    const response = service.sendJoinResponse(
+      'Alice',
+      false,
+      'secret',
+      'fresh-challenge',
+      () => false
+    );
+    await Promise.resolve();
+    resolveResponseHash('response-hash');
+
+    expect(await response).toBeFalse();
+    expect(wsMock.sendMessage).not.toHaveBeenCalled();
   });
 });

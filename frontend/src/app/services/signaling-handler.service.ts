@@ -287,15 +287,18 @@ export class SignalingHandlerService {
     muted: boolean,
     passphrase: string,
     challenge: string,
-  ): Promise<void> {
+    isSessionCurrent: () => boolean = () => true,
+  ): Promise<boolean> {
     const passphraseHash = await this.crypto.sha256(passphrase);
     const response = await this.crypto.sha256(passphraseHash + challenge);
+    if (!isSessionCurrent()) return false;
     this.ws.sendMessage({
       type: "join-response",
       name: displayName,
       muted,
       response,
     });
+    return true;
   }
 
   private getString(

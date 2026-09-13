@@ -181,3 +181,9 @@ secrets/
 .temp/
 tmp/
 temp/
+
+# Graphify local state; version the root graph and report only.
+**/graphify-out/**
+!/graphify-out/
+!/graphify-out/graph.json
+!/graphify-out/GRAPH_REPORT.md

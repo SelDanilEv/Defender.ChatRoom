@@ -11,7 +11,7 @@ import { Router } from '@angular/router';
 import { CommonModule } from '@angular/common';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { toSignal } from '@angular/core/rxjs-interop';
-import { filter } from 'rxjs';
+import { filter, Subscription } from 'rxjs';
 
 import { LanguageSelectorComponent } from '../components/language-selector/language-selector.component';
 import { ParticipantComponent } from '../components/participant/participant.component';
@@ -58,7 +58,11 @@ export class RoomComponent implements OnInit, OnDestroy {
   private joinHandled = false;
   private joinSent = false;
   private isProcessingJoin = false;
+  private isSubmittingChallenge = false;
+  private roomGeneration = 0;
+  private challengeSubmissionToken = 0;
   private hasDroppedFromCall = false;
+  private isCleaningUp = false;
   private toastTimeout: ReturnType<typeof setTimeout> | null = null;
 
   protected readonly participantLeftToast = signal<string | null>(null);
@@ -80,6 +84,19 @@ export class RoomComponent implements OnInit, OnDestroy {
     if (msg) void this.onSignalingMessage(msg);
   });
 
+  private readonly rejoinSubscription: Subscription = this.ws.rejoinRequired$.subscribe(() => {
+    this.handleRejoinRequired();
+  });
+
+  private readonly microphoneTrackEndedSubscription: Subscription = this.audio.microphoneTrackEnded$.subscribe(() => {
+    if (this.isCleaningUp || this.roomState.getIsLeaving()) return;
+    void this.dropCurrentUser('room.micTrackEnded');
+  });
+
+  private readonly terminalIssueSubscription: Subscription = this.ws.terminalIssue$.subscribe(issueKey => {
+    void this.dropCurrentUser(issueKey);
+  });
+
   private readonly localIssueEffect = effect(() => {
     const issueKey = this.healthMonitor.localIssue();
     if (!issueKey) return;
@@ -89,7 +106,7 @@ export class RoomComponent implements OnInit, OnDestroy {
 
   private readonly microphoneEffect = effect(() => {
     const granted = this.audio.microphoneGranted$();
-    if (!granted || this.isProcessingJoin) return;
+    if (granted !== true || this.isProcessingJoin) return;
 
     const stream = this.audio.getLocalStream();
     if (!stream || !this.ws.isConnected()) return;
@@ -101,33 +118,20 @@ export class RoomComponent implements OnInit, OnDestroy {
       return;
     }
 
-    this.isProcessingJoin = true;
-    const passphrase = this.roomState.getPassphrase();
-    const awaitingChallenge = this.roomState.getAwaitingChallenge();
-
-    if (passphrase && awaitingChallenge) {
-      this.signalingHandler
-        .sendJoinResponse(
-          this.displayName(),
-          this.audio.isMuted$(),
-          passphrase,
-          this.roomState.getPendingChallenge()!
-        )
-        .then(() => {})
-        .catch(() => {
-          this.isProcessingJoin = false;
-        });
-    } else {
-      this.signalingHandler.sendJoin(
-        this.displayName(),
-        this.audio.isMuted$()
-      );
+    if (this.roomState.getPassphrase()) {
+      const challenge = this.roomState.getPendingChallenge();
+      if (!challenge || !this.roomState.getAwaitingChallenge()) return;
+      void this.respondToChallenge(challenge);
+      return;
     }
 
+    this.isProcessingJoin = true;
+    this.signalingHandler.sendJoin(
+      this.displayName(),
+      this.audio.isMuted$()
+    );
     this.joinSent = true;
-    this.ws.startHeartbeat();
-    this.ws.setupActivityTracking();
-    this.healthMonitor.startMonitoring();
+    this.startLocalSession();
   });
 
   constructor() {
@@ -135,6 +139,7 @@ export class RoomComponent implements OnInit, OnDestroy {
   }
 
   ngOnInit(): void {
+    this.roomGeneration++;
     const state = history.state as { displayName?: string; passphrase?: string };
     this.roomState.initialize(state?.displayName ?? '', state?.passphrase ?? '');
 
@@ -148,6 +153,9 @@ export class RoomComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.rejoinSubscription.unsubscribe();
+    this.microphoneTrackEndedSubscription.unsubscribe();
+    this.terminalIssueSubscription.unsubscribe();
     this.cleanup();
     document.removeEventListener('click', this.userGestureHandler);
   }
@@ -200,9 +208,14 @@ export class RoomComponent implements OnInit, OnDestroy {
       this.joinHandled = true;
       this.joinSent = true;
       this.isProcessingJoin = false;
+      this.ws.acknowledgeRejoin();
     }
 
     const outcome = await this.signalingHandler.handleMessage(message, deps);
+
+    if (message.type === 'challenge') {
+      if (this.isMicrophoneReady()) await this.respondToChallenge(message['challenge']);
+    }
 
     if (message.type === 'joined') {
       this.peerOrchestrator.processPendingPeers();
@@ -233,11 +246,104 @@ export class RoomComponent implements OnInit, OnDestroy {
     void this.peerConnection.resumeRemoteAudio();
   };
 
+  private handleRejoinRequired(): void {
+    if (this.roomState.getIsLeaving() || this.hasDroppedFromCall) return;
+    this.roomGeneration++;
+    this.challengeSubmissionToken++;
+    const completedInitialJoin = this.joinHandled;
+
+    this.peerConnection.cleanup();
+    this.peerOrchestrator.reset();
+    this.roomState.setSelfId('');
+    this.roomState.setPendingChallenge('');
+    this.roomState.setAwaitingChallenge(false);
+    this.joinHandled = false;
+    this.joinSent = false;
+    this.isProcessingJoin = false;
+    this.isSubmittingChallenge = false;
+    if (!this.audio.getLocalStream()) {
+      if (completedInitialJoin) void this.dropCurrentUser('room.micTrackEnded');
+      return;
+    }
+    this.resendRetainedJoin();
+  }
+
+  private resendRetainedJoin(): void {
+    if (this.audio.microphoneGranted$() !== true) return;
+
+    const stream = this.audio.getLocalStream();
+    if (!stream) return;
+
+    this.setupLocalTrackMonitoring();
+    if (this.roomState.getPassphrase()) {
+      const challenge = this.roomState.getPendingChallenge();
+      if (challenge && this.roomState.getAwaitingChallenge()) void this.respondToChallenge(challenge);
+      return;
+    }
+
+    if (!this.roomState.getPassphrase()) {
+      this.signalingHandler.sendJoin(this.displayName(), this.audio.isMuted$());
+      this.joinSent = true;
+    }
+
+    this.startLocalSession();
+  }
+
+  private async respondToChallenge(challenge: unknown): Promise<void> {
+    const passphrase = this.roomState.getPassphrase();
+    if (!this.isMicrophoneReady() || !passphrase || typeof challenge !== 'string' || !challenge) return;
+    if (this.isSubmittingChallenge) return;
+
+    const roomGeneration = this.roomGeneration;
+    const challengeSubmissionToken = ++this.challengeSubmissionToken;
+    const socketGeneration = this.ws.getSocketGeneration();
+    this.isSubmittingChallenge = true;
+    this.isProcessingJoin = true;
+    try {
+      const sent = await this.signalingHandler.sendJoinResponse(
+        this.displayName(),
+        this.audio.isMuted$(),
+        passphrase,
+        challenge,
+        () => this.isCurrentChallengeSubmission(roomGeneration, challengeSubmissionToken, socketGeneration)
+      );
+      if (!sent || !this.isCurrentChallengeSubmission(roomGeneration, challengeSubmissionToken, socketGeneration)) return;
+      this.joinSent = true;
+      this.roomState.setPendingChallenge('');
+      this.roomState.setAwaitingChallenge(false);
+      this.startLocalSession();
+    } finally {
+      if (this.roomGeneration !== roomGeneration || this.challengeSubmissionToken !== challengeSubmissionToken) return;
+      this.isSubmittingChallenge = false;
+      this.isProcessingJoin = false;
+    }
+  }
+
+  private isCurrentChallengeSubmission(
+    roomGeneration: number,
+    challengeSubmissionToken: number,
+    socketGeneration: number
+  ): boolean {
+    return this.roomGeneration === roomGeneration
+      && this.challengeSubmissionToken === challengeSubmissionToken
+      && this.ws.isSocketGenerationCurrent(socketGeneration);
+  }
+
+  private isMicrophoneReady(): boolean {
+    return this.audio.microphoneGranted$() === true && !!this.audio.getLocalStream();
+  }
+
+  private startLocalSession(): void {
+    this.ws.startHeartbeat();
+    this.ws.setupActivityTracking();
+    this.healthMonitor.startMonitoring();
+  }
+
   private setupLocalTrackMonitoring(): void {
     const track = this.audio.getLocalAudioTrack();
     if (!track) return;
     track.onended = () => {
-      if (this.roomState.getIsLeaving()) return;
+      if (this.isCleaningUp || this.roomState.getIsLeaving()) return;
       void this.dropCurrentUser('room.micTrackEnded');
     };
   }
@@ -253,19 +359,28 @@ export class RoomComponent implements OnInit, OnDestroy {
   }
 
   private cleanup(): void {
-    if (this.toastTimeout) {
-      clearTimeout(this.toastTimeout);
-      this.toastTimeout = null;
+    if (this.isCleaningUp) return;
+    this.isCleaningUp = true;
+    this.roomGeneration++;
+    this.challengeSubmissionToken++;
+    try {
+      if (this.toastTimeout) {
+        clearTimeout(this.toastTimeout);
+        this.toastTimeout = null;
+      }
+      this.participantLeftToast.set(null);
+      this.healthMonitor.stopMonitoring();
+      this.isProcessingJoin = false;
+      this.isSubmittingChallenge = false;
+      this.joinHandled = false;
+      this.joinSent = false;
+      this.peerOrchestrator.reset();
+      this.ws.disconnect();
+      this.peerConnection.cleanup();
+      this.audio.cleanup();
+    } finally {
+      this.isCleaningUp = false;
     }
-    this.participantLeftToast.set(null);
-    this.healthMonitor.stopMonitoring();
-    this.isProcessingJoin = false;
-    this.joinHandled = false;
-    this.joinSent = false;
-    this.peerOrchestrator.reset();
-    this.ws.disconnect();
-    this.peerConnection.cleanup();
-    this.audio.cleanup();
   }
 
   private async dropCurrentUser(reasonKey: string): Promise<void> {
@@ -273,6 +388,8 @@ export class RoomComponent implements OnInit, OnDestroy {
       return;
     }
 
+    this.roomGeneration++;
+    this.challengeSubmissionToken++;
     this.hasDroppedFromCall = true;
     this.roomState.setIsLeaving(true);
     await this.sendLeaveAndWait();

@@ -125,12 +125,14 @@ Defender.ChatRoom/
 | `/reset` | GET, POST | Disconnects all clients and clears room; requires passphrase |
 
 **WebSocket connection flow:**
-1. Accept WebSocket; get or generate `clientId` from query
-2. If existing connection for same `clientId`, close it and cleanup
-3. Add connection to `WebSocketConnectionService`
-4. Send `challenge` if `Room.Passphrase` is set
-5. Run `WebSocketHandlerService.HandleWebSocketAsync`
-6. On exit (close/error), run `CleanupConnection`
+1. Accept WebSocket; get or generate `clientId` from query.
+2. If an existing connection has the same `clientId`, close it and identity-aware cleanup runs for
+   that exact socket.
+3. Add the new socket to `WebSocketConnectionService`.
+4. Send `challenge` if `Room.Passphrase` is set.
+5. Run `WebSocketHandlerService.HandleWebSocketAsync(clientId, socket)`.
+6. On exit (close/error), run `CleanupConnection(clientId, socket)`; a superseded socket cannot remove
+   the replacement connection or participant.
 
 **/reset flow:**
 - Requires `Room.Passphrase` to be configured
@@ -167,12 +169,25 @@ Scoped (per request/connection):
 
 ### 4.5 WebSocketHandlerService
 
-- Receive loop: reads messages, updates `LastSeen`, passes to `SignalingService.ProcessMessageAsync`
-- Ping task: sends raw `ping` every `HeartbeatSeconds` (capped at 60); client must reply `pong`
-- Inactivity check: if `LastSeen` is older than `InactivityMinutes`, sends `kicked` and closes connection
-- `CleanupConnection`: removes from RoomService, broadcasts `participant-left` (reason: `disconnect`), removes from ConnectionService
+- `HandleWebSocketAsync` reads one complete WebSocket message at a time. It uses a reusable transport
+  buffer plus a per-message accumulator, counts bytes, and allows at most `MaxMessageBytes` (64 KiB).
+- Complete text is decoded with strict UTF-8 and passed once to `SignalingService.ProcessMessageAsync`.
+  Overflow closes with WebSocket status `MessageTooBig` (1009) before dispatch. Binary frames receive an
+  error message and are not parsed as JSON; the connection remains available for later text frames.
+  Close frames never enter JSON parsing.
+- Ping task sends raw `ping` through the serialized `WebSocketMessageService` path every
+  `HeartbeatSeconds` (capped at 60); client must reply `pong`.
+- Inactivity check: if `LastSeen` is older than `InactivityMinutes`, sends `kicked` and closes connection.
+- `CleanupConnection(clientId, socket)` removes only the currently registered socket, then removes the
+  participant, broadcasts `participant-left` with reason `disconnect`, and releases connection state.
 
 ### 4.6 SignalingService — Message Handlers
+
+For `answer` and `ice`, `ProcessMessageAsync(connectionId, senderSocket, message)` validates required
+non-empty JSON strings before target lookup or relay. `answer` requires non-empty `toId` and `sdp`;
+`ice` requires non-empty `toId` and a string `candidate`, with an explicitly present empty candidate
+reserved for end-of-candidates. Invalid payloads return category-specific client errors and do not
+trigger target lookup or relay.
 
 | type | Handler | Notes |
 |------|----------|-------|
@@ -182,8 +197,8 @@ Scoped (per request/connection):
 | `heartbeat` | — | Updates LastSeen |
 | `mute` | HandleMuteAsync | Updates mute state, broadcasts participant-mute |
 | `offer` | HandleOfferAsync | Relays to toId with fromId, name, muted, sdp |
-| `answer` | HandleAnswerAsync | Relays to toId |
-| `ice` | HandleIceAsync | Relays to toId |
+| `answer` | HandleAnswerAsync | Validates `toId` and `sdp`, then relays to `toId` |
+| `ice` | HandleIceAsync | Validates `toId` and `candidate`, then relays to `toId` |
 
 Error responses: `{ type: "error", message: "..." }` for invalid JSON, missing type, unknown type, processing errors.
 
@@ -218,7 +233,7 @@ Error responses: `{ type: "error", message: "..." }` for invalid JSON, missing t
 ### 5.3 RoomComponent — Lifecycle
 
 1. **ngOnInit**: Initialize RoomStateService from `history.state`, cleanup peers, connect WebSocket, request mic (if permission already granted), start local track monitoring
-2. **messageEffect**: Subscribes to `WebSocketService.messages$`; each message → `handleSignalingMessage`
+2. **messageEffect**: Subscribes to `WebSocketService.messages$`; each message → `onSignalingMessage`
 3. **microphoneEffect**: When mic granted + WS connected + not processing join:
    - If awaiting challenge → `sendJoinResponse()`
    - Else → `sendJoinMessage()`
@@ -230,36 +245,66 @@ Error responses: `{ type: "error", message: "..." }` for invalid JSON, missing t
 | Service | Responsibility |
 |---------|----------------|
 | **ClientIdService** | Persists clientId in localStorage; UUID v4 format |
-| **WebSocketService** | Connect, send, `messages$` Subject, reconnect (max 10), heartbeat (30s), activity tracking, message queue |
+| **WebSocketService** | Connect, send, `messages$` Subject, bounded reconnect/rejoin state machine, heartbeat, activity tracking, message queue |
 | **RoomStateService** | displayName, passphrase, selfId, challenge, awaitingChallenge, isLeaving, errorMessage; `sha256()` for passphrase |
 | **AudioService** | getUserMedia, mute toggle, volume, mic level, localStream; optionally uses AudioContext for gain |
 | **PeerConnectionService** | One RTCPeerConnection per remote participant; offer/answer/ICE; participant list with audioElement |
-| **HealthMonitorService** | Periodic health check (WebSocket, local audio, peer connections, AudioContext); recovery logic; forceRecovery |
+| **HealthMonitorService** | 3-second health checks; `startMonitoring()`, `stopMonitoring()`, `localIssue`, and peer recovery requests |
 
 ### 5.5 WebSocketService Details
 
-- **Local dev**: `ws://localhost:8080/ws` when `port === '4200'`
-- **Docker/prod**: Same host, `/ws` path
-- **Reconnect**: Exponential backoff, max 10 attempts
-- **Connection quality**: Monitors time since last ping; >60s = poor, >90s = unstable (closes)
-- **Message queue**: Up to 100 messages when disconnected; flushed on reconnect
+- **Local dev**: `ws://localhost:8080/ws` when `port === '4200'`.
+- **Docker/prod**: Same host, `/ws` path.
+- **Reconnect**: one timer at a time, delays `[1000, 2000, 4000, 8000, 10000]` ms, maximum five attempts.
+  `WebSocketService` retains session intent and stable client ID. `RoomComponent` and
+  `RoomStateService` retain room credentials, while `AudioService` retains the active local audio
+  stream during unexpected loss.
+- **Rejoin**: replacement socket emits read-only `rejoinRequired$`; status remains `reconnecting` until
+  the room join flow receives `joined` and calls `acknowledgeRejoin()`. `terminalIssue$` emits once after
+  exhaustion. Explicit disconnect cancels timers and suppresses stale socket events through a generation
+  guard.
+- **Connection quality**: opens reset quality to `good`; transport errors set quality to `poor`.
+- **Message queue**: up to 100 messages when disconnected; bounded flush runs after socket open and
+  rejoin state remains explicit.
 
 ### 5.6 PeerConnectionService — WebRTC
 
-- **STUN**: `stun:stun.l.google.com:19302`
-- **Offerer selection**: `selfId < participantId` (string comparison)
-- **Retry**: Up to 3 retries on failed/disconnected
-- **Audio**: Creates `<audio>` element, autoplay, appends to body
-- **Volume**: Applied to each participant's `audioElement.volume`
+- **STUN**: `stun:stun.l.google.com:19302`.
+- **Offerer selection**: `selfId < participantId` (string comparison).
+- **ICE queues**: `handleIce` owns a queue per remote participant. `drainIceQueue` waits for the
+  description prerequisite, preserves arrival order, serializes concurrent drains, retains failed
+  candidates for bounded retry, and checks peer generation before applying candidates.
+- **Recovery**: `requestRecovery(remoteId)` coordinates peer lifecycle. `disconnected` gets a 5-second
+  grace period. Failed peers use at most two rebuild or ICE-restart attempts with 1-second and 2-second
+  delays, then are removed with queue and listener cleanup. The peer state handler performs final
+  cleanup for `closed`; `HealthMonitorService` requests recovery for failed or closed health states.
+- **Audio**: creates `<audio>` element, autoplay, appends to body. New peers add active processed mic
+  track only.
+- **Track swap**: `replaceLocalTrack(previousTrack, nextTrack)` snapshots matching senders and awaits
+  `replaceTrack(nextTrack)` for every sender before old-track cleanup.
+- **Volume**: applied to each participant's `audioElement.volume`.
 
 ### 5.7 HealthMonitorService
 
-- Checks every 5s: WebSocket, local audio track, peer connections, AudioContext
-- States: `healthy`, `unhealthy`, `recovering`
-- Recovery: reconnect WS, re-request mic, re-create failed peer connections, resume AudioContext
-- Max 5 recovery attempts; `forceRecovery()` resets and re-checks
+- Checks every 3s: WebSocket, local audio track, peer connections, and `AudioContext` after
+  `startMonitoring()`; `stopMonitoring()` clears the timer and local issue.
+- A `reconnecting` WebSocket is monitored without ejecting the room. Failed or closed peers call
+  `PeerConnectionService.requestRecovery`; transient `disconnected` peers remain alive during grace.
+- `localIssue` reports terminal local conditions such as disconnected WebSocket or ended microphone
+  track. Peer recovery requests are sent through `PeerConnectionService.requestRecovery`.
 
-### 5.8 i18n
+### 5.8 AudioService
+
+- `requestMicrophoneAccess()` creates raw capture, gain graph, and `MediaStreamDestination` before
+  setting `microphoneGranted$`.
+- Readiness requires processed destination track, active local stream, gain node, and running
+  `AudioContext`. The raw capture stream stays private and live as gain-graph input. The public local
+  stream contains destination output only. Existing senders are updated through `replaceLocalTrack`.
+  Cleanup stops both tracks, releases graph resources, and is idempotent. Requests are generation-guarded,
+  and suspended contexts fail readiness after bounded resume attempts.
+- `setMicLevel` updates current `GainNode.gain`; it does not create another track.
+
+### 5.9 i18n
 
 - **CustomTranslateLoader**: Inline translations in `translation-loader.service.ts`
 - **Languages**: `en`, `ru`, `bl` (Belarusian)
@@ -391,14 +436,25 @@ All messages are JSON with `type` field.
 
 ### Backend (xUnit)
 
-- **Location**: `backend/Defender.ChatRoom.Tests/`
-- **Run**: `dotnet test` from `backend/`
-- **Projects**: RoomServiceTests, ChallengeServiceTests, CryptographyServiceTests (referenced in structure)
+- **Location**: `backend/Defender.ChatRoom.Tests/`.
+- **Normal run**: `dotnet restore backend/Defender.ChatRoom.sln`,
+  `dotnet build backend/Defender.ChatRoom.sln`, then
+  `dotnet test backend/Defender.ChatRoom.Tests/Defender.ChatRoom.Tests.csproj`.
+- **Recursive artifact workaround**: if pre-existing ignored `bin/obj` recursion causes `MSB3030`, use
+  an isolated temporary output root:
+  `dotnet restore backend/Defender.ChatRoom.sln --artifacts-path <temp>`;
+  `dotnet build backend/Defender.ChatRoom.sln --no-restore --artifacts-path <temp>`;
+  `dotnet test backend/Defender.ChatRoom.Tests/Defender.ChatRoom.Tests.csproj --no-build --no-restore --artifacts-path <temp>`.
+- **Task 6 proof**: isolated restore passed, solution build passed with 0 warnings and 0 errors, and
+  the full backend suite passed 72 tests.
 
 ### Frontend (Karma + Jasmine)
 
-- **Run**: `npm test` from `frontend/`
-- **Specs**: e.g. `client-id.service.spec.ts`, `room-state.service.spec.ts`
+- **Install**: `npm ci` from `frontend/`.
+- **Build**: `npm run build`.
+- **Tests**: `npm test -- --watch=false --browsers=ChromeHeadless`.
+- **Task 6 proof**: `npm ci` completed, production build passed, and ChromeHeadless executed 82 tests
+  with `TOTAL: 82 SUCCESS`.
 
 ---
 

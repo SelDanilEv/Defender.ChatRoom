@@ -58,8 +58,16 @@ public class RoomResetHandler
                 try
                 {
                     var json = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(body);
+                    if (json.ValueKind != System.Text.Json.JsonValueKind.Object)
+                        return (null, Results.BadRequest(new { error = "Invalid JSON body" }));
+
                     if (json.TryGetProperty("passphrase", out var prop))
+                    {
+                        if (prop.ValueKind != System.Text.Json.JsonValueKind.String)
+                            return (null, Results.BadRequest(new { error = "Invalid JSON body" }));
+
                         return (prop.GetString(), null);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -78,10 +86,27 @@ public class RoomResetHandler
         {
             try
             {
-                if (kvp.Value.State == WebSocketState.Open)
+                if (kvp.Value.State != WebSocketState.Open)
+                    continue;
+
+                var disconnected = false;
+                var sent = await _connectionService.SendIfCurrentAsync(
+                    kvp.Key,
+                    kvp.Value,
+                    async cancellationToken =>
+                    {
+                        await _messageService.SendMessageAsync(
+                            kvp.Value,
+                            new { type = "kicked", reason = "room_reset" },
+                            cancellationToken);
+                        await kvp.Value.CloseAsync(
+                            WebSocketCloseStatus.NormalClosure,
+                            "Room reset",
+                            cancellationToken);
+                        disconnected = true;
+                    });
+                if (sent && disconnected)
                 {
-                    await _messageService.SendMessageAsync(kvp.Value, new { type = "kicked", reason = "room_reset" });
-                    await kvp.Value.CloseAsync(WebSocketCloseStatus.NormalClosure, "Room reset", CancellationToken.None);
                     count++;
                 }
             }

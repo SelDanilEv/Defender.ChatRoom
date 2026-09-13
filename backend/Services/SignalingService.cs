@@ -42,11 +42,18 @@ public class SignalingService
 
     public async Task ProcessMessageAsync(string connectionId, WebSocket ws, string message)
     {
-        JsonElement root;
+        await _connectionService.ExecuteIfCurrentAsync(
+            connectionId,
+            ws,
+            () => ProcessCurrentMessageAsync(connectionId, ws, message));
+    }
+
+    private async Task ProcessCurrentMessageAsync(string connectionId, WebSocket ws, string message)
+    {
+        JsonDocument document;
         try
         {
-            var doc = JsonDocument.Parse(message);
-            root = doc.RootElement;
+            document = JsonDocument.Parse(message);
         }
         catch (JsonException ex)
         {
@@ -55,56 +62,72 @@ public class SignalingService
             return;
         }
 
-        if (!root.TryGetProperty("type", out var typeProp))
+        using (document)
         {
-            await SendErrorAsync(ws, "Missing type");
-            return;
-        }
-
-        var type = typeProp.GetString();
-        if (string.IsNullOrEmpty(type))
-        {
-            await SendErrorAsync(ws, "Invalid type");
-            return;
-        }
-
-        try
-        {
-            switch (type)
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
             {
-                case "join":
-                    await HandleJoinAsync(connectionId, ws, root);
-                    break;
-                case "join-response":
-                    await HandleJoinResponseAsync(connectionId, ws, root);
-                    break;
-                case "leave":
-                    HandleLeave(connectionId);
-                    break;
-                case "heartbeat":
-                    _roomService.UpdateLastSeen(connectionId);
-                    break;
-                case "mute":
-                    await HandleMuteAsync(connectionId, ws, root);
-                    break;
-                case "offer":
-                    await HandleOfferAsync(connectionId, root);
-                    break;
-                case "answer":
-                    await HandleAnswerAsync(connectionId, root);
-                    break;
-                case "ice":
-                    await HandleIceAsync(connectionId, root);
-                    break;
-                default:
-                    await SendErrorAsync(ws, "Unknown message type");
-                    break;
+                await SendErrorAsync(ws, "Invalid type");
+                return;
             }
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"Error processing message: {ex.Message}");
-            await SendErrorAsync(ws, "Processing failed");
+
+            if (!root.TryGetProperty("type", out var typeProp))
+            {
+                await SendErrorAsync(ws, "Missing type");
+                return;
+            }
+
+            if (typeProp.ValueKind != JsonValueKind.String)
+            {
+                await SendErrorAsync(ws, "Invalid type");
+                return;
+            }
+
+            var type = typeProp.GetString();
+            if (string.IsNullOrWhiteSpace(type))
+            {
+                await SendErrorAsync(ws, "Invalid type");
+                return;
+            }
+
+            try
+            {
+                switch (type)
+                {
+                    case "join":
+                        await HandleJoinAsync(connectionId, ws, root);
+                        break;
+                    case "join-response":
+                        await HandleJoinResponseAsync(connectionId, ws, root);
+                        break;
+                    case "leave":
+                        HandleLeave(connectionId);
+                        break;
+                    case "heartbeat":
+                        _roomService.UpdateLastSeen(connectionId);
+                        break;
+                    case "mute":
+                        await HandleMuteAsync(connectionId, ws, root);
+                        break;
+                    case "offer":
+                        await HandleOfferAsync(connectionId, ws, root);
+                        break;
+                    case "answer":
+                        await HandleAnswerAsync(connectionId, ws, root);
+                        break;
+                    case "ice":
+                        await HandleIceAsync(connectionId, ws, root);
+                        break;
+                    default:
+                        await SendErrorAsync(ws, "Unknown message type");
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Error processing message: {ex.Message}");
+                await SendErrorAsync(ws, "Processing failed");
+            }
         }
     }
 
@@ -120,13 +143,25 @@ public class SignalingService
     {
         if (!string.IsNullOrEmpty(_roomPassphraseHash))
         {
-            var challenge = _challengeService.GenerateAndStoreChallenge(connectionId);
-            await _messageService.SendMessageAsync(ws, new { type = "challenge", challenge = challenge });
+            await _connectionService.SendIfCurrentAsync(
+                connectionId,
+                ws,
+                async cancellationToken =>
+                {
+                    var challenge = _challengeService.GenerateAndStoreChallenge(connectionId);
+                    await _messageService.SendMessageAsync(ws, new { type = "challenge", challenge }, cancellationToken);
+                });
         }
     }
 
     private async Task HandleJoinAsync(string connectionId, WebSocket ws, JsonElement data)
     {
+        if (!TryGetJoinFields(data, out var name, out var muted))
+        {
+            await SendErrorAsync(ws, "Invalid join payload");
+            return;
+        }
+
         if (!string.IsNullOrEmpty(_roomPassphraseHash))
         {
             await _messageService.SendMessageAsync(ws, new
@@ -137,38 +172,39 @@ public class SignalingService
             return;
         }
 
-        await CompleteJoinAsync(connectionId, ws, data);
+        await CompleteJoinAsync(connectionId, ws, name, muted);
     }
 
     private async Task HandleJoinResponseAsync(string connectionId, WebSocket ws, JsonElement data)
     {
+        if (!TryGetJoinFields(data, out var name, out var muted)
+            || !TryGetOptionalString(data, "response", out var providedResponse))
+        {
+            await SendErrorAsync(ws, "Invalid join payload");
+            return;
+        }
+
         if (!string.IsNullOrEmpty(_roomPassphraseHash))
         {
             var challenge = _challengeService.GetChallenge(connectionId);
 
             if (string.IsNullOrEmpty(challenge))
             {
-                await _messageService.SendMessageAsync(ws, new
+                await SendAndCloseAsync(ws, new
                 {
                     type = "join-error",
                     message = "No pending challenge. Please reconnect."
-                });
-                await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "No challenge", CancellationToken.None);
+                }, WebSocketCloseStatus.PolicyViolation, "No challenge");
                 return;
             }
 
-            var providedResponse = data.TryGetProperty("response", out var responseProp) 
-                ? responseProp.GetString() 
-                : null;
-
             if (string.IsNullOrEmpty(providedResponse))
             {
-                await _messageService.SendMessageAsync(ws, new
+                await SendAndCloseAsync(ws, new
                 {
                     type = "join-error",
                     message = "Invalid response"
-                });
-                await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Invalid response", CancellationToken.None);
+                }, WebSocketCloseStatus.PolicyViolation, "Invalid response");
                 return;
             }
 
@@ -176,27 +212,24 @@ public class SignalingService
 
             if (providedResponse != expectedResponse)
             {
-                await _messageService.SendMessageAsync(ws, new
+                await SendAndCloseAsync(ws, new
                 {
                     type = "join-error",
                     message = "Invalid passphrase"
-                });
-                await ws.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Invalid passphrase", CancellationToken.None);
+                }, WebSocketCloseStatus.PolicyViolation, "Invalid passphrase");
                 return;
             }
 
             _challengeService.RemoveChallenge(connectionId);
         }
 
-        await CompleteJoinAsync(connectionId, ws, data);
+        await CompleteJoinAsync(connectionId, ws, name, muted);
     }
 
-    private async Task CompleteJoinAsync(string connectionId, WebSocket ws, JsonElement data)
+    private async Task CompleteJoinAsync(string connectionId, WebSocket ws, string? name, bool muted)
     {
-        var name = data.TryGetProperty("name", out var nameProp) ? nameProp.GetString() : null;
         if (string.IsNullOrWhiteSpace(name))
             name = $"Guest-{Random.Shared.Next(1000, 9999)}";
-        var muted = data.TryGetProperty("muted", out var mutedProp) && mutedProp.GetBoolean();
         
         var existingParticipant = _roomService.GetParticipant(connectionId);
         if (existingParticipant != null)
@@ -243,6 +276,13 @@ public class SignalingService
             await SendErrorAsync(ws, "Missing muted");
             return;
         }
+
+        if (mutedProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+        {
+            await SendErrorAsync(ws, "Invalid mute payload");
+            return;
+        }
+
         var muted = mutedProp.GetBoolean();
         if (_roomService.UpdateMuteState(connectionId, muted))
         {
@@ -250,20 +290,12 @@ public class SignalingService
         }
     }
 
-    private async Task HandleOfferAsync(string connectionId, JsonElement data)
+    private async Task HandleOfferAsync(string connectionId, WebSocket senderWs, JsonElement data)
     {
-        if (!data.TryGetProperty("toId", out var toIdProp) || !data.TryGetProperty("sdp", out var sdpProp))
+        if (!TryGetRequiredString(data, "toId", out var toId)
+            || !TryGetRequiredString(data, "sdp", out var sdp))
         {
-            var senderWs = _connectionService.GetConnection(connectionId);
-            if (senderWs != null) await SendErrorAsync(senderWs, "Missing toId or sdp");
-            return;
-        }
-        var toId = toIdProp.GetString();
-        var sdp = sdpProp.GetString();
-        if (string.IsNullOrEmpty(toId) || string.IsNullOrEmpty(sdp))
-        {
-            var senderWs = _connectionService.GetConnection(connectionId);
-            if (senderWs != null) await SendErrorAsync(senderWs, "Invalid toId or sdp");
+            await SendErrorAsync(senderWs, "Invalid offer payload");
             return;
         }
 
@@ -273,59 +305,171 @@ public class SignalingService
             var participant = _roomService.GetParticipant(connectionId);
             var name = participant?.Name ?? "Guest";
             var muted = participant?.Muted ?? false;
-            await _messageService.SendMessageAsync(targetWs, new
-            {
-                type = "offer",
-                fromId = connectionId,
-                name = name,
-                muted = muted,
-                sdp = sdp
-            });
+            await _connectionService.SendIfCurrentAsync(
+                toId,
+                targetWs,
+                cancellationToken => _messageService.SendMessageAsync(targetWs, new
+                {
+                    type = "offer",
+                    fromId = connectionId,
+                    name = name,
+                    muted = muted,
+                    sdp = sdp
+                }, cancellationToken));
         }
     }
 
-    private async Task HandleAnswerAsync(string connectionId, JsonElement data)
+    private async Task HandleAnswerAsync(string connectionId, WebSocket senderWs, JsonElement data)
     {
-        var toId = data.GetProperty("toId").GetString();
-        var sdp = data.GetProperty("sdp").GetString();
-
-        if (string.IsNullOrEmpty(toId) || string.IsNullOrEmpty(sdp))
+        if (!TryGetRequiredString(data, "toId", out var toId)
+            || !TryGetRequiredString(data, "sdp", out var sdp))
         {
+            Console.WriteLine($"Invalid answer payload - ClientId: {connectionId}");
+            await SendErrorAsync(senderWs, "Invalid answer payload");
             return;
         }
 
         var targetWs = _connectionService.GetConnection(toId);
         if (targetWs != null)
         {
-            await _messageService.SendMessageAsync(targetWs, new
-            {
-                type = "answer",
-                fromId = connectionId,
-                sdp = sdp
-            });
+            await _connectionService.SendIfCurrentAsync(
+                toId,
+                targetWs,
+                cancellationToken => _messageService.SendMessageAsync(targetWs, new
+                {
+                    type = "answer",
+                    fromId = connectionId,
+                    sdp = sdp
+                }, cancellationToken));
         }
     }
 
-    private async Task HandleIceAsync(string connectionId, JsonElement data)
+    private async Task HandleIceAsync(string connectionId, WebSocket senderWs, JsonElement data)
     {
-        var toId = data.GetProperty("toId").GetString();
-        var candidate = data.GetProperty("candidate").GetString();
-
-        if (string.IsNullOrEmpty(toId) || string.IsNullOrEmpty(candidate))
+        if (!TryGetRequiredString(data, "toId", out var toId)
+            || !data.TryGetProperty("candidate", out var candidateProp)
+            || candidateProp.ValueKind != JsonValueKind.String)
         {
+            Console.WriteLine($"Invalid ice payload - ClientId: {connectionId}");
+            await SendErrorAsync(senderWs, "Invalid ice payload");
+            return;
+        }
+
+        var candidate = candidateProp.GetString();
+        if (candidate is null || (candidate.Length > 0 && string.IsNullOrWhiteSpace(candidate)))
+        {
+            Console.WriteLine($"Invalid ice payload - ClientId: {connectionId}");
+            await SendErrorAsync(senderWs, "Invalid ice payload");
             return;
         }
 
         var targetWs = _connectionService.GetConnection(toId);
         if (targetWs != null)
         {
-            await _messageService.SendMessageAsync(targetWs, new
-            {
-                type = "ice",
-                fromId = connectionId,
-                candidate = candidate
-            });
+            await _connectionService.SendIfCurrentAsync(
+                toId,
+                targetWs,
+                cancellationToken => _messageService.SendMessageAsync(targetWs, new
+                {
+                    type = "ice",
+                    fromId = connectionId,
+                    candidate = candidate
+                }, cancellationToken));
         }
+    }
+
+    private async Task SendAndCloseAsync(
+        WebSocket ws,
+        object message,
+        WebSocketCloseStatus closeStatus,
+        string closeDescription)
+    {
+        using var operationCancellation = _messageService.CreateBoundedCancellationTokenSource();
+        await _messageService.SendMessageAsync(ws, message, operationCancellation.Token);
+        if (operationCancellation.IsCancellationRequested)
+        {
+            return;
+        }
+
+        try
+        {
+            await ws.CloseAsync(closeStatus, closeDescription, operationCancellation.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    private static bool TryGetRequiredString(JsonElement data, string propertyName, out string value)
+    {
+        value = string.Empty;
+
+        if (data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty(propertyName, out var property)
+            || property.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        var candidate = property.GetString();
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return false;
+        }
+
+        value = candidate;
+        return true;
+    }
+
+    private static bool TryGetJoinFields(JsonElement data, out string? name, out bool muted)
+    {
+        name = null;
+        muted = false;
+
+        if (data.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (data.TryGetProperty("name", out var nameProp))
+        {
+            if (nameProp.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            name = nameProp.GetString();
+        }
+
+        if (data.TryGetProperty("muted", out var mutedProp))
+        {
+            if (mutedProp.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            {
+                return false;
+            }
+
+            muted = mutedProp.GetBoolean();
+        }
+
+        return true;
+    }
+
+    private static bool TryGetOptionalString(JsonElement data, string propertyName, out string? value)
+    {
+        value = null;
+
+        if (!data.TryGetProperty(propertyName, out var property))
+        {
+            return true;
+        }
+
+        if (property.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+
+        value = property.GetString();
+        return true;
     }
 
     private void BroadcastParticipantJoined(string connectionId, string name, bool muted)

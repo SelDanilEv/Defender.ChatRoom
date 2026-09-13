@@ -77,7 +77,11 @@ class Program
                 Console.WriteLine($"Replacing existing connection for client ID: {clientId}");
                 try
                 {
-                    await existingConnection.CloseAsync(WebSocketCloseStatus.NormalClosure, "Replaced by new connection", CancellationToken.None);
+                    using var replacementCancellation = messageService.CreateBoundedCancellationTokenSource(context.RequestAborted);
+                    await existingConnection.CloseAsync(
+                        WebSocketCloseStatus.NormalClosure,
+                        "Replaced by new connection",
+                        replacementCancellation.Token);
                 }
                 catch (Exception ex)
                 {
@@ -85,7 +89,7 @@ class Program
                 }
                 finally
                 {
-                    handlerService.CleanupConnection(clientId);
+                    handlerService.CleanupConnection(clientId, existingConnection);
                 }
             }
 
@@ -108,7 +112,7 @@ class Program
             }
             finally
             {
-                handlerService.CleanupConnection(clientId);
+                handlerService.CleanupConnection(clientId, ws);
             }
 
             return Results.Empty;

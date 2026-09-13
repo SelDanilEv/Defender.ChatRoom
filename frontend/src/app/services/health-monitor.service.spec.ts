@@ -5,7 +5,7 @@ import { AudioService } from './audio.service';
 
 describe('HealthMonitorService', () => {
   let webSocketMock: jasmine.SpyObj<WebSocketService>;
-  let peerConnectionMock: jasmine.SpyObj<PeerConnectionService>;
+  let peerConnectionMock: jasmine.SpyObj<PeerConnectionService> & { requestRecovery: jasmine.Spy };
   let audioMock: AudioService & {
     getLocalAudioTrack: jasmine.Spy;
     microphoneGranted$: () => boolean;
@@ -16,10 +16,11 @@ describe('HealthMonitorService', () => {
     webSocketMock = jasmine.createSpyObj<WebSocketService>('WebSocketService', ['getStatus']);
     webSocketMock.getStatus.and.returnValue('connected');
 
-    peerConnectionMock = jasmine.createSpyObj<PeerConnectionService>('PeerConnectionService', [
+    peerConnectionMock = jasmine.createSpyObj('PeerConnectionService', [
       'getParticipants',
       'removeParticipant',
-    ]);
+      'requestRecovery',
+    ]) as jasmine.SpyObj<PeerConnectionService> & { requestRecovery: jasmine.Spy };
     peerConnectionMock.getParticipants.and.returnValue([]);
 
     audioMock = {
@@ -54,6 +55,14 @@ describe('HealthMonitorService', () => {
     expect(service.localIssue()).toBe('room.disconnected');
   });
 
+  it('keeps monitoring while websocket reconnects', () => {
+    webSocketMock.getStatus.and.returnValue('reconnecting');
+
+    service.startMonitoring();
+
+    expect(service.localIssue()).toBeNull();
+  });
+
   it('sets local issue when microphone track is missing', () => {
     audioMock.getLocalAudioTrack.and.returnValue(undefined);
 
@@ -62,7 +71,25 @@ describe('HealthMonitorService', () => {
     expect(service.localIssue()).toBe('room.micTrackEnded');
   });
 
-  it('drops unhealthy peers from the participants list', () => {
+  it('healthCheck_DoesNotRemoveDisconnectedPeer', () => {
+    const participant: Participant = {
+      id: 'remote-1',
+      name: 'Alice',
+      muted: false,
+      peerConnection: {
+        connectionState: 'disconnected',
+        iceConnectionState: 'disconnected',
+      } as unknown as RTCPeerConnection,
+    };
+    peerConnectionMock.getParticipants.and.returnValue([participant]);
+
+    service.startMonitoring();
+
+    expect(peerConnectionMock.removeParticipant).not.toHaveBeenCalled();
+    expect(peerConnectionMock.requestRecovery).not.toHaveBeenCalled();
+  });
+
+  it('healthCheck_RequestsRecoveryForFailedPeer', () => {
     const participant: Participant = {
       id: 'remote-1',
       name: 'Alice',
@@ -85,6 +112,7 @@ describe('HealthMonitorService', () => {
 
     service.startMonitoring();
 
-    expect(peerConnectionMock.removeParticipant).toHaveBeenCalledWith('remote-1');
+    expect(peerConnectionMock.requestRecovery).toHaveBeenCalledWith('remote-1');
+    expect(peerConnectionMock.removeParticipant).not.toHaveBeenCalled();
   });
 });

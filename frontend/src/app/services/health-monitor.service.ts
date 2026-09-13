@@ -49,7 +49,8 @@ export class HealthMonitorService {
       return;
     }
 
-    if (this.webSocketService.getStatus() !== 'connected') {
+    const webSocketStatus = this.webSocketService.getStatus();
+    if (webSocketStatus !== 'connected' && webSocketStatus !== 'reconnecting') {
       this.localIssueKey.set('room.disconnected');
       return;
     }
@@ -63,16 +64,12 @@ export class HealthMonitorService {
     }
 
     const participants = this.peerConnectionService.getParticipants();
-    const participantsToDrop = participants
-      .filter((participant) => this.isPeerUnhealthy(participant))
-      .map((participant) => participant.id);
-
-    participantsToDrop.forEach((participantId) => {
-      this.peerConnectionService.removeParticipant(participantId);
-    });
+    participants
+      .filter((participant) => this.needsRecovery(participant))
+      .forEach((participant) => this.peerConnectionService.requestRecovery(participant.id));
   }
 
-  private isPeerUnhealthy(participant: Participant): boolean {
+  private needsRecovery(participant: Participant): boolean {
     const pc = participant.peerConnection;
     if (!pc) {
       return true;
@@ -83,10 +80,8 @@ export class HealthMonitorService {
 
     if (
       connectionState === 'failed' ||
-      connectionState === 'disconnected' ||
       connectionState === 'closed' ||
       iceConnectionState === 'failed' ||
-      iceConnectionState === 'disconnected' ||
       iceConnectionState === 'closed'
     ) {
       return true;

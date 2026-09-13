@@ -1,4 +1,16 @@
 import { Injectable, signal } from '@angular/core';
+import { Subject } from 'rxjs';
+
+import { PeerConnectionService } from './peer-connection.service';
+
+interface ProcessedTrackSetup {
+  context: AudioContext;
+  source: MediaStreamAudioSourceNode;
+  gain: GainNode;
+  outboundStream: MediaStream;
+  processedTrack: MediaStreamTrack;
+  stateChangeHandler: () => void;
+}
 
 @Injectable({
   providedIn: 'root'
@@ -6,12 +18,13 @@ import { Injectable, signal } from '@angular/core';
 export class AudioService {
   private localStream?: MediaStream;
   private localAudioTrack?: MediaStreamTrack;
+  private rawCaptureTrack?: MediaStreamTrack;
   private audioContext?: AudioContext;
   private gainNode?: GainNode;
   private mediaStreamSource?: MediaStreamAudioSourceNode;
-  private originalTrack?: MediaStreamTrack;
-  private usingProcessedTrack = false;
-  private isInitializing = false;
+  private stateChangeHandler?: () => void;
+  private rawTrackEndedHandler?: () => void;
+  private requestGeneration = 0;
 
   private readonly microphoneGranted = signal(false);
   private readonly requestingAccess = signal(false);
@@ -19,6 +32,7 @@ export class AudioService {
   private readonly volume = signal(100);
   private readonly micLevel = signal(100);
   private readonly isMuted = signal(false);
+  private readonly microphoneTrackEndedSubject = new Subject<void>();
 
   readonly microphoneGranted$ = this.microphoneGranted.asReadonly();
   readonly requestingAccess$ = this.requestingAccess.asReadonly();
@@ -26,57 +40,80 @@ export class AudioService {
   readonly volume$ = this.volume.asReadonly();
   readonly micLevel$ = this.micLevel.asReadonly();
   readonly isMuted$ = this.isMuted.asReadonly();
+  readonly microphoneTrackEnded$ = this.microphoneTrackEndedSubject.asObservable();
 
-  constructor() {}
+  constructor(private readonly peerConnections: PeerConnectionService) {}
 
   async requestMicrophoneAccess(): Promise<boolean> {
-    if (this.requestingAccess() || this.microphoneGranted()) {
-      return this.microphoneGranted();
-    }
+    if (this.microphoneGranted()) return true;
+    if (this.requestingAccess()) return false;
 
-    if (this.isInitializing) {
-      return false;
-    }
-
+    const generation = ++this.requestGeneration;
     this.requestingAccess.set(true);
     this.errorMessage.set('');
 
+    let stream: MediaStream | undefined;
+    let rawTrack: MediaStreamTrack | undefined;
+    let context: AudioContext | undefined;
+    let source: MediaStreamAudioSourceNode | undefined;
+    let gain: GainNode | undefined;
+    let outboundStream: MediaStream | undefined;
+    let processedTrack: MediaStreamTrack | undefined;
+    let stateChangeHandler: (() => void) | undefined;
+
     try {
-      try {
-        this.localStream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true
-          }
-        });
-      } catch {
-        this.localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await this.captureMicrophone();
+      if (!this.isCurrentRequest(generation)) {
+        this.stopTracks(stream);
+        return false;
       }
-      const tracks = this.localStream.getAudioTracks();
-      if (tracks.length === 0) {
-        throw new Error('No audio tracks available');
+
+      rawTrack = stream.getAudioTracks()[0];
+      if (!rawTrack || rawTrack.readyState !== 'live') throw new Error('No audio tracks available');
+
+      const processedTrackSetup = this.createProcessedTrack(stream, generation);
+      ({ context, source, gain, outboundStream, processedTrack, stateChangeHandler } = processedTrackSetup instanceof Promise
+        ? await processedTrackSetup
+        : processedTrackSetup);
+      if (!processedTrack || !outboundStream || !this.isCurrentRequest(generation)) {
+        this.stopTrack(rawTrack);
+        this.releaseGraph(context, source, gain, stateChangeHandler);
+        return false;
       }
-      this.localAudioTrack = tracks[0];
+
+      this.localStream = outboundStream;
+      this.localAudioTrack = processedTrack;
+      this.rawCaptureTrack = rawTrack;
+      this.audioContext = context;
+      this.mediaStreamSource = source;
+      this.gainNode = gain;
+      this.stateChangeHandler = stateChangeHandler;
+      const capturedRawTrack = rawTrack;
+      const rawTrackEndedHandler = () => this.handleRawCaptureTrackEnded(capturedRawTrack);
+      capturedRawTrack.onended = rawTrackEndedHandler;
+      this.rawTrackEndedHandler = rawTrackEndedHandler;
+
+      await this.peerConnections.replaceLocalTrack(rawTrack, processedTrack);
+      if (!this.isCurrentRequest(generation)) {
+        this.stopTrack(rawTrack);
+        return false;
+      }
+
+      processedTrack.enabled = rawTrack.enabled;
       this.microphoneGranted.set(true);
-      this.requestingAccess.set(false);
-      await this.setupMicrophoneGain();
       return true;
-    } catch (error: any) {
-      this.requestingAccess.set(false);
-      this.cleanup();
-
-      let errorKey = 'room.micUserInteraction';
-      if (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError') {
-        errorKey = 'room.micPermissionDenied';
-      } else if (error.name === 'NotFoundError' || error.name === 'DevicesNotFoundError') {
-        errorKey = 'room.noMicFound';
-      } else if (error.name === 'NotReadableError' || error.name === 'TrackStartError') {
-        errorKey = 'room.micInUse';
+    } catch (error: unknown) {
+      if (this.isCurrentRequest(generation)) {
+        this.stopTrack(rawTrack);
+        this.releaseCurrentResources();
+        this.errorMessage.set(this.getMicrophoneErrorKey(error));
+      } else {
+        this.stopTrack(rawTrack);
+        this.releaseGraph(context, source, gain, stateChangeHandler);
       }
-
-      this.errorMessage.set(errorKey);
       return false;
+    } finally {
+      if (this.isCurrentRequest(generation)) this.requestingAccess.set(false);
     }
   }
 
@@ -93,8 +130,8 @@ export class AudioService {
   }
 
   toggleMute(): void {
-    if (this.localAudioTrack && this.localAudioTrack.readyState === 'live') {
-      this.isMuted.update((muted: boolean) => !muted);
+    if (this.localAudioTrack?.readyState === 'live') {
+      this.isMuted.update(muted => !muted);
       this.localAudioTrack.enabled = !this.isMuted();
     }
   }
@@ -120,142 +157,188 @@ export class AudioService {
     return this.micLevel();
   }
 
-  updateVolumeForParticipants(participants: any[]): void {
-    const volumeLevel = this.volume() / 100;
-    participants.forEach(p => {
-      if (p.audioElement) {
-        p.audioElement.volume = Math.min(volumeLevel, 1.0);
-      }
+  updateVolumeForParticipants(participants: Array<{ audioElement?: HTMLAudioElement }>): void {
+    const volumeLevel = Math.min(this.volume() / 100, 1);
+    participants.forEach(participant => {
+      if (participant.audioElement) participant.audioElement.volume = volumeLevel;
     });
   }
 
   cleanup(): void {
-    this.isInitializing = false;
-
-    if (this.gainNode) {
-      try {
-        this.gainNode.disconnect();
-      } catch (error) {
-      }
-      this.gainNode = undefined;
-    }
-
-    if (this.mediaStreamSource) {
-      try {
-        this.mediaStreamSource.disconnect();
-      } catch (error) {
-      }
-      this.mediaStreamSource = undefined;
-    }
-
-    if (this.audioContext && this.audioContext.state !== 'closed') {
-      try {
-        this.audioContext.close();
-      } catch (error) {
-      }
-      this.audioContext = undefined;
-    }
-
-    if (this.localStream) {
-      this.localStream.getTracks().forEach(track => {
-        try {
-          if (track.readyState !== 'ended') {
-            track.stop();
-          }
-        } catch (error) {
-        }
-      });
-      this.localStream = undefined;
-    }
-
-    if (this.localAudioTrack) {
-      this.localAudioTrack = undefined;
-    }
-
-    this.originalTrack = undefined;
-    this.usingProcessedTrack = false;
-    this.microphoneGranted.set(false);
-    this.requestingAccess.set(false);
+    this.requestGeneration++;
+    this.releaseCurrentResources();
   }
 
   async resumeAudioContext(): Promise<void> {
-    if (this.audioContext && this.audioContext.state === 'suspended') {
-      try {
-        await this.audioContext.resume();
-      } catch (error) {
-        console.error('Error resuming audio context:', error);
-      }
+    const context = this.audioContext;
+    if (!context || context.state !== 'suspended') return;
+
+    try {
+      await context.resume();
+      if ((context.state as AudioContextState) !== 'running') throw new Error('Audio context did not resume');
+    } catch {
+      if (this.audioContext !== context) return;
+      this.requestGeneration++;
+      this.releaseCurrentResources();
+      this.errorMessage.set('room.micUserInteraction');
     }
   }
 
-  private async setupMicrophoneGain(): Promise<void> {
-    if (!this.localStream || !this.localAudioTrack || this.isInitializing) {
-      return;
-    }
-
-    if (this.localAudioTrack.readyState !== 'live') {
-      return;
-    }
-
-    this.isInitializing = true;
+  private async captureMicrophone(): Promise<MediaStream> {
     try {
-      this.audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
-      
-      if (this.audioContext.state === 'suspended') {
-        try {
-          await this.audioContext.resume();
-        } catch (error) {
-          this.isInitializing = false;
-          return;
+      return await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
         }
-      }
-
-      if (this.audioContext.state !== 'running') {
-        this.isInitializing = false;
-        return;
-      }
-
-      if (!this.localAudioTrack || this.localAudioTrack.readyState !== 'live') {
-        this.isInitializing = false;
-        return;
-      }
-
-      this.originalTrack = this.localAudioTrack;
-      this.mediaStreamSource = this.audioContext.createMediaStreamSource(this.localStream);
-      this.gainNode = this.audioContext.createGain();
-      this.mediaStreamSource.connect(this.gainNode);
-
-      const destination = this.audioContext.createMediaStreamDestination();
-      this.gainNode.connect(destination);
-
-      this.updateMicGain();
-
-      const newTrack = destination.stream.getAudioTracks()[0];
-      if (!newTrack) {
-        this.isInitializing = false;
-        return;
-      }
-
-      this.localStream.removeTrack(this.originalTrack);
-      newTrack.enabled = this.originalTrack.enabled;
-      this.localStream.addTrack(newTrack);
-      this.localAudioTrack = newTrack;
-      this.usingProcessedTrack = true;
-    } catch (error) {
-      console.error('Error setting up microphone gain:', error);
-    } finally {
-      this.isInitializing = false;
+      });
+    } catch {
+      return navigator.mediaDevices.getUserMedia({ audio: true });
     }
+  }
+
+  private createProcessedTrack(
+    stream: MediaStream,
+    generation: number
+  ): ProcessedTrackSetup | Promise<ProcessedTrackSetup> {
+    const AudioContextConstructor = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const context = new AudioContextConstructor();
+    if (context.state === 'suspended') {
+      return context.resume()
+        .then(() => {
+          if (context.state !== 'running') throw new Error('Audio context is not running');
+          return this.buildProcessedTrack(context, stream, generation);
+        })
+        .catch((error: unknown) => {
+          this.releaseGraph(context);
+          throw error;
+        });
+    }
+
+    if (context.state !== 'running') {
+      this.releaseGraph(context);
+      throw new Error('Audio context is not running');
+    }
+    return this.buildProcessedTrack(context, stream, generation);
+  }
+
+  private buildProcessedTrack(
+    context: AudioContext,
+    stream: MediaStream,
+    generation: number
+  ): ProcessedTrackSetup {
+    let source: MediaStreamAudioSourceNode | undefined;
+    let gain: GainNode | undefined;
+    try {
+      source = context.createMediaStreamSource(stream);
+      gain = context.createGain();
+      const destination = context.createMediaStreamDestination();
+      source.connect(gain);
+      gain.connect(destination);
+      this.setGainValue(gain);
+
+      const processedTrack = destination.stream.getAudioTracks()[0];
+      if (!processedTrack) throw new Error('No processed audio track available');
+
+      const stateChangeHandler = () => {
+        if (!this.isCurrentRequest(generation) && this.audioContext !== context) return;
+        if (context.state === 'suspended') void this.resumeAudioContext();
+      };
+      context.addEventListener('statechange', stateChangeHandler);
+
+      return { context, source, gain, outboundStream: destination.stream, processedTrack, stateChangeHandler };
+    } catch (error: unknown) {
+      this.releaseGraph(context, source, gain);
+      throw error;
+    }
+  }
+
+  private handleRawCaptureTrackEnded(rawTrack: MediaStreamTrack): void {
+    if (this.rawCaptureTrack !== rawTrack) return;
+
+    this.requestGeneration++;
+    this.releaseCurrentResources();
+    this.microphoneTrackEndedSubject.next();
+  }
+
+  private releaseCurrentResources(): void {
+    const rawTrack = this.rawCaptureTrack;
+    const processedTrack = this.localAudioTrack;
+    const context = this.audioContext;
+    const source = this.mediaStreamSource;
+    const gain = this.gainNode;
+    const stateChangeHandler = this.stateChangeHandler;
+
+    if (rawTrack && rawTrack.onended === this.rawTrackEndedHandler) rawTrack.onended = null;
+    if (processedTrack) processedTrack.onended = null;
+
+    this.localStream = undefined;
+    this.localAudioTrack = undefined;
+    this.rawCaptureTrack = undefined;
+    this.audioContext = undefined;
+    this.mediaStreamSource = undefined;
+    this.gainNode = undefined;
+    this.stateChangeHandler = undefined;
+    this.rawTrackEndedHandler = undefined;
+    this.microphoneGranted.set(false);
+    this.requestingAccess.set(false);
+    this.isMuted.set(false);
+
+    this.stopTrack(rawTrack);
+    this.stopTrack(processedTrack);
+    this.releaseGraph(context, source, gain, stateChangeHandler);
+  }
+
+  private releaseGraph(
+    context?: AudioContext,
+    source?: MediaStreamAudioSourceNode,
+    gain?: GainNode,
+    stateChangeHandler?: () => void
+  ): void {
+    if (stateChangeHandler) context?.removeEventListener('statechange', stateChangeHandler);
+    try {
+      gain?.disconnect();
+    } catch {
+    }
+    try {
+      source?.disconnect();
+    } catch {
+    }
+    if (context && context.state !== 'closed') void context.close().catch(() => {});
   }
 
   private updateMicGain(): void {
-    if (this.gainNode && this.audioContext && this.audioContext.state === 'running') {
+    if (this.gainNode) this.setGainValue(this.gainNode);
+  }
+
+  private setGainValue(gain: GainNode): void {
+    gain.gain.value = Math.max(0, Math.min(1, this.micLevel() / 100));
+  }
+
+  private isCurrentRequest(generation: number): boolean {
+    return this.requestGeneration === generation;
+  }
+
+  private stopTracks(stream: MediaStream): void {
+    stream.getTracks().forEach(track => this.stopTrack(track));
+  }
+
+  private stopTrack(track?: MediaStreamTrack): void {
+    const activeTrack = track;
+    if (activeTrack && activeTrack.readyState !== 'ended') {
       try {
-        const gainValue = Math.max(0, Math.min(1, this.micLevel() / 100));
-        this.gainNode.gain.value = gainValue;
-      } catch (error) {
-        console.error('Error updating mic gain:', error);
+        activeTrack.stop();
+      } catch {
       }
     }
+  }
+
+  private getMicrophoneErrorKey(error: unknown): string {
+    const name = error instanceof Error ? error.name : '';
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') return 'room.micPermissionDenied';
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return 'room.noMicFound';
+    if (name === 'NotReadableError' || name === 'TrackStartError') return 'room.micInUse';
+    return 'room.micUserInteraction';
   }
 }
