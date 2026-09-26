@@ -108,6 +108,28 @@ h2 {
   border: 2px solid #555;
 }
 
+.participant-card-speaking {
+  border: 2px solid #51cf66;
+  box-shadow: 0 0 12px rgba(81, 207, 102, 0.6);
+  animation: participant-speaking-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes participant-speaking-pulse {
+  0%, 100% {
+    box-shadow: 0 0 12px rgba(81, 207, 102, 0.6);
+  }
+  50% {
+    box-shadow: 0 0 20px rgba(81, 207, 102, 0.95);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .participant-card-speaking {
+    animation: none;
+    box-shadow: 0 0 12px rgba(81, 207, 102, 0.6);
+  }
+}
+
 .participant-avatar {
   width: 64px;
   height: 64px;

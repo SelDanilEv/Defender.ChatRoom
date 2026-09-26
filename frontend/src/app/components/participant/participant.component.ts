@@ -7,7 +7,12 @@ import { TranslateModule } from '@ngx-translate/core';
   standalone: true,
   imports: [CommonModule, TranslateModule],
   template: `
-    <div class="participant-card" [class.participant-card-self]="isSelf()" [class.participant-card-other]="!isSelf()">
+    <div
+      class="participant-card"
+      [class.participant-card-self]="isSelf()"
+      [class.participant-card-other]="!isSelf()"
+      [class.participant-card-speaking]="speaking()"
+    >
       <div class="participant-avatar">
         <span class="participant-initial">{{ name().charAt(0).toUpperCase() }}</span>
       </div>
@@ -19,8 +24,10 @@ import { TranslateModule } from '@ngx-translate/core';
         <div class="participant-status">
           @if (muted()) {
             <span class="status-muted">🔇 {{ 'room.muted' | translate }}</span>
-          } @else {
+          } @else if (speaking()) {
             <span class="status-speaking">🔊 {{ 'room.speaking' | translate }}</span>
+          } @else {
+            <span class="status-speaking">🎙️ {{ 'room.micOn' | translate }}</span>
           }
         </div>
       </div>
@@ -31,4 +38,5 @@ export class ParticipantComponent {
   name = input.required<string>();
   muted = input.required<boolean>();
   isSelf = input.required<boolean>();
+  speaking = input<boolean>(false);
 }

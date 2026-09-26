@@ -33,6 +33,7 @@
           [name]="displayName()"
           [muted]="audio.isMuted$()"
           [isSelf]="true"
+          [speaking]="selfSpeaking()"
         ></app-participant>
 
         @for (p of participants(); track p.id) {
@@ -40,6 +41,7 @@
             [name]="p.name"
             [muted]="p.muted"
             [isSelf]="false"
+            [speaking]="isParticipantSpeaking(p.id)"
           ></app-participant>
         }
 

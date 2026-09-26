@@ -1,5 +1,7 @@
 import { Injectable, signal } from '@angular/core';
 
+import { SpeakingDetectorService } from './speaking-detector.service';
+
 export interface Participant {
   id: string;
   name: string;
@@ -63,6 +65,8 @@ export class PeerConnectionService {
   private readonly recoveryInFlight = new Map<string, number>();
 
   readonly participants$ = this.participants.asReadonly();
+
+  constructor(private readonly speakingDetector: SpeakingDetectorService) {}
 
   async createPeerConnection(
     remoteId: string,
@@ -131,6 +135,8 @@ export class PeerConnectionService {
         p.audioElement = audio;
         document.body.appendChild(audio);
         audio.play().catch(() => {});
+
+        this.speakingDetector.attach(remoteId, stream, p.muted);
       };
 
       pc.onicecandidate = (ev) => {
@@ -566,6 +572,7 @@ export class PeerConnectionService {
 
     const participant = this.participants().find(p => p.id === remoteId);
     this.disposeAudioElement(participant?.audioElement);
+    this.speakingDetector.detach(remoteId);
     this.participants.update(list => list.filter(p => p.id !== remoteId));
     peerConnection.close();
   }
@@ -643,6 +650,7 @@ export class PeerConnectionService {
     this.participants.update(list =>
       list.map(p => (p.id === id ? { ...p, muted } : p))
     );
+    this.speakingDetector.setMuted(id, muted);
   }
 
   updateVolume(volume: number): void {
@@ -704,6 +712,7 @@ export class PeerConnectionService {
     if (!p) return;
     p.peerConnection?.close();
     this.disposeAudioElement(p.audioElement);
+    this.speakingDetector.detach(id);
     this.participants.update(list => list.filter(x => x.id !== id));
   }
 
@@ -711,6 +720,7 @@ export class PeerConnectionService {
     this.participants().forEach(p => {
       p.peerConnection?.close();
       this.disposeAudioElement(p.audioElement);
+      this.speakingDetector.detach(p.id);
     });
     this.participants.set([]);
     this.pendingCreates.clear();

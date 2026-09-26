@@ -11,6 +11,7 @@ A minimal self-hosted web application for audio-only group calls. Single shared 
 - Mute/unmute controls
 - Volume control
 - Minimal UI, dependency-light
+- Real-time speaking indicator on participant cards (volume-based, not just mute state)
 
 ## Tech Stack
 

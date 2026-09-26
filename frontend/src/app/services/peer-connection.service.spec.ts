@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 
 import { PeerConnectionService, Participant } from './peer-connection.service';
+import { SpeakingDetectorService } from './speaking-detector.service';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -79,10 +80,21 @@ async function flushMicrotasks(): Promise<void> {
 
 describe('PeerConnectionService', () => {
   let service: PeerConnectionService;
+  let speakingDetectorMock: jasmine.SpyObj<SpeakingDetectorService>;
   let originalPeerConnection: typeof RTCPeerConnection | undefined;
 
   beforeEach(() => {
-    TestBed.configureTestingModule({});
+    speakingDetectorMock = jasmine.createSpyObj<SpeakingDetectorService>('SpeakingDetectorService', [
+      'attach',
+      'setMuted',
+      'detach',
+      'isSpeaking',
+      'dispose',
+      'useAudioContext',
+    ]);
+    TestBed.configureTestingModule({
+      providers: [{ provide: SpeakingDetectorService, useValue: speakingDetectorMock }],
+    });
     service = TestBed.inject(PeerConnectionService);
     FakePeerConnection.instances = [];
     FakePeerConnection.createOfferFactory = undefined;

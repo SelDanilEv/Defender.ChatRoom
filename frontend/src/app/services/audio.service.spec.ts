@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 
 import { AudioService } from './audio.service';
 import { PeerConnectionService } from './peer-connection.service';
+import { SpeakingDetectorService } from './speaking-detector.service';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -88,6 +89,7 @@ class FakeAudioContext {
 describe('AudioService', () => {
   let service: AudioService;
   let peerConnectionMock: { replaceLocalTrack: jasmine.Spy };
+  let speakingDetectorMock: jasmine.SpyObj<SpeakingDetectorService>;
   let getUserMedia: jasmine.Spy;
   let originalGetUserMedia: MediaDevices['getUserMedia'];
   let originalAudioContext: typeof AudioContext | undefined;
@@ -96,8 +98,19 @@ describe('AudioService', () => {
     peerConnectionMock = {
       replaceLocalTrack: jasmine.createSpy('replaceLocalTrack').and.resolveTo(),
     };
+    speakingDetectorMock = jasmine.createSpyObj('SpeakingDetectorService', [
+      'attach',
+      'setMuted',
+      'detach',
+      'isSpeaking',
+      'dispose',
+      'useAudioContext',
+    ]);
     TestBed.configureTestingModule({
-      providers: [{ provide: PeerConnectionService, useValue: peerConnectionMock }],
+      providers: [
+        { provide: PeerConnectionService, useValue: peerConnectionMock },
+        { provide: SpeakingDetectorService, useValue: speakingDetectorMock },
+      ],
     });
     service = TestBed.inject(AudioService);
 

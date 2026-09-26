@@ -26,7 +26,8 @@ import { RoomStateService } from '../services/room-state.service';
 import { HealthMonitorService } from '../services/health-monitor.service';
 import { SignalingHandlerService } from '../services/signaling-handler.service';
 import { PeerOrchestratorService } from '../services/peer-orchestrator.service';
-import type { SignalingMessage } from '../models/signaling';
+import { SpeakingDetectorService } from '../services/speaking-detector.service';
+import { SELF_PARTICIPANT_ID, type SignalingMessage } from '../models/signaling';
 
 @Component({
   selector: 'app-room',
@@ -53,6 +54,7 @@ export class RoomComponent implements OnInit, OnDestroy {
   protected readonly healthMonitor = inject(HealthMonitorService);
   protected readonly peerConnection = inject(PeerConnectionService);
   protected readonly roomState = inject(RoomStateService);
+  private readonly speakingDetector = inject(SpeakingDetectorService);
 
   private clientId = '';
   private joinHandled = false;
@@ -73,6 +75,11 @@ export class RoomComponent implements OnInit, OnDestroy {
     return key ? this.translate.instant(key) : '';
   });
   protected readonly participantCount = computed(() => this.participants().length + 1);
+  protected readonly selfSpeaking = this.speakingDetector.isSpeaking(SELF_PARTICIPANT_ID);
+
+  protected isParticipantSpeaking(id: string): boolean {
+    return this.speakingDetector.isSpeaking(id)();
+  }
 
   private readonly messageSubscription = toSignal(
     this.ws.messages$.pipe(filter((m): m is SignalingMessage => !!m)),

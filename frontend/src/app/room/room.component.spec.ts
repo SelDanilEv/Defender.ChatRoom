@@ -12,6 +12,7 @@ import { PeerConnectionService } from '../services/peer-connection.service';
 import { PeerOrchestratorService } from '../services/peer-orchestrator.service';
 import { RoomStateService } from '../services/room-state.service';
 import { SignalingHandlerService } from '../services/signaling-handler.service';
+import { SpeakingDetectorService } from '../services/speaking-detector.service';
 import { WebSocketService } from '../services/websocket.service';
 
 describe('RoomComponent reconnect handling', () => {
@@ -90,7 +91,15 @@ describe('RoomComponent reconnect handling', () => {
     peerConnectionMock.getParticipants.and.returnValue([]);
     peerConnectionMock.resumeRemoteAudio.and.resolveTo();
 
-    realAudioService = new AudioService(peerConnectionMock);
+    const speakingDetectorMock = jasmine.createSpyObj<SpeakingDetectorService>('SpeakingDetectorService', [
+      'attach',
+      'setMuted',
+      'detach',
+      'isSpeaking',
+      'dispose',
+      'useAudioContext',
+    ]);
+    realAudioService = new AudioService(peerConnectionMock, speakingDetectorMock);
     audioMock.microphoneTrackEnded$ = merge(
       rawTrackEnded$.asObservable(),
       realAudioService.microphoneTrackEnded$

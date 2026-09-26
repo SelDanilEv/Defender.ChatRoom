@@ -1,7 +1,9 @@
 import { Injectable, signal } from '@angular/core';
 import { Subject } from 'rxjs';
 
+import { SELF_PARTICIPANT_ID } from '../models/signaling';
 import { PeerConnectionService } from './peer-connection.service';
+import { SpeakingDetectorService } from './speaking-detector.service';
 
 interface ProcessedTrackSetup {
   context: AudioContext;
@@ -42,7 +44,10 @@ export class AudioService {
   readonly isMuted$ = this.isMuted.asReadonly();
   readonly microphoneTrackEnded$ = this.microphoneTrackEndedSubject.asObservable();
 
-  constructor(private readonly peerConnections: PeerConnectionService) {}
+  constructor(
+    private readonly peerConnections: PeerConnectionService,
+    private readonly speakingDetector: SpeakingDetectorService
+  ) {}
 
   async requestMicrophoneAccess(): Promise<boolean> {
     if (this.microphoneGranted()) return true;
@@ -88,6 +93,8 @@ export class AudioService {
       this.mediaStreamSource = source;
       this.gainNode = gain;
       this.stateChangeHandler = stateChangeHandler;
+      if (this.audioContext) this.speakingDetector.useAudioContext(this.audioContext);
+      this.speakingDetector.attach(SELF_PARTICIPANT_ID, this.localStream, this.getIsMuted());
       const capturedRawTrack = rawTrack;
       const rawTrackEndedHandler = () => this.handleRawCaptureTrackEnded(capturedRawTrack);
       capturedRawTrack.onended = rawTrackEndedHandler;
@@ -129,10 +136,15 @@ export class AudioService {
     return this.audioContext?.state ?? null;
   }
 
+  getAudioContext(): AudioContext | undefined {
+    return this.audioContext;
+  }
+
   toggleMute(): void {
     if (this.localAudioTrack?.readyState === 'live') {
       this.isMuted.update(muted => !muted);
       this.localAudioTrack.enabled = !this.isMuted();
+      this.speakingDetector.setMuted(SELF_PARTICIPANT_ID, this.isMuted());
     }
   }
 
