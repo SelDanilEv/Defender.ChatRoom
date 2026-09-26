@@ -275,9 +275,67 @@ public class SignalingServiceTests
         await context.Service.ProcessMessageAsync(
             "sender",
             context.Sender,
-            $"{{\"type\":\"join-response\",\"name\":\"Sender\",\"muted\":false,\"response\":\"{response}\"}}");
+            $"{{\"type\":\"join-response\",\"name\":\"Sender\",\"muted\":false,\"protocol\":{SignalingService.MinimumClientProtocol},\"response\":\"{response}\"}}");
 
         Assert.Equal("sender", GetMessage(context.Sender, "joined").GetProperty("selfId").GetString());
+    }
+
+    [Fact]
+    public async Task Join_WithCurrentProtocol_JoinsAndNotifiesOthers()
+    {
+        var context = CreateContext();
+        context.RoomService.RemoveParticipant("sender");
+
+        await context.Service.ProcessMessageAsync(
+            "sender",
+            context.Sender,
+            $"{{\"type\":\"join\",\"name\":\"Sender\",\"muted\":false,\"protocol\":{SignalingService.MinimumClientProtocol}}}");
+
+        Assert.Equal("sender", GetMessage(context.Sender, "joined").GetProperty("selfId").GetString());
+        Assert.Equal("Sender", context.RoomService.GetParticipant("sender")?.Name);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(",\"protocol\":1")]
+    [InlineData(",\"protocol\":\"2\"")]
+    public async Task Join_WithMissingOrOutdatedProtocol_RejectsAsClientOutdated(string protocolField)
+    {
+        var context = CreateContext();
+        context.RoomService.RemoveParticipant("sender");
+
+        await context.Service.ProcessMessageAsync(
+            "sender",
+            context.Sender,
+            $"{{\"type\":\"join\",\"name\":\"Sender\",\"muted\":false{protocolField}}}");
+
+        var joinError = GetMessage(context.Sender, "join-error");
+        Assert.Equal(SignalingService.ClientOutdatedErrorCode, joinError.GetProperty("code").GetString());
+        Assert.Null(context.RoomService.GetParticipant("sender"));
+        Assert.Empty(context.Target.SentTextMessages);
+    }
+
+    [Fact]
+    public async Task JoinResponse_WithoutProtocol_RejectsAsClientOutdated()
+    {
+        const string passphrase = "secret";
+        var context = CreateContext(passphrase);
+        var cryptography = new CryptographyService();
+        context.RoomService.RemoveParticipant("sender");
+
+        await context.Service.SendChallengeAsync("sender", context.Sender);
+        var challenge = GetMessage(context.Sender, "challenge").GetProperty("challenge").GetString();
+        var response = cryptography.ComputeSha256Hash(cryptography.ComputeSha256Hash(passphrase) + challenge);
+
+        await context.Service.ProcessMessageAsync(
+            "sender",
+            context.Sender,
+            $"{{\"type\":\"join-response\",\"name\":\"Sender\",\"muted\":false,\"response\":\"{response}\"}}");
+
+        var joinError = GetMessage(context.Sender, "join-error");
+        Assert.Equal(SignalingService.ClientOutdatedErrorCode, joinError.GetProperty("code").GetString());
+        Assert.Null(context.RoomService.GetParticipant("sender"));
+        Assert.Empty(context.Target.SentTextMessages);
     }
 
     private static void AssertInvalidPayload(FakeWebSocket sender, FakeWebSocket target, string category)

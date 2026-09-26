@@ -82,7 +82,7 @@ public class WebSocketHandlerServiceTests
 
     private static string CreateJoinPayload(int byteLength)
     {
-        const string prefix = "{\"type\":\"join\",\"name\":\"Alice\",\"muted\":false,\"padding\":\"";
+        const string prefix = "{\"type\":\"join\",\"name\":\"Alice\",\"muted\":false,\"protocol\":2,\"padding\":\"";
         const string suffix = "\"}";
         var paddingLength = byteLength - Encoding.UTF8.GetByteCount(prefix) - Encoding.UTF8.GetByteCount(suffix);
         Assert.True(paddingLength >= 0);
@@ -98,7 +98,7 @@ public class WebSocketHandlerServiceTests
         var ws = new FakeWebSocket();
         connectionService.AddConnection("conn1", ws);
         ws.EnqueueTextFrame("{\"type\":\"join\",\"name\":", endOfMessage: false);
-        ws.EnqueueTextFrame("\"Alice\",\"muted\":false}", endOfMessage: true);
+        ws.EnqueueTextFrame("\"Alice\",\"muted\":false,\"protocol\":2}", endOfMessage: true);
         ws.EnqueueCloseFrame();
 
         await sut.HandleWebSocketAsync("conn1", ws);

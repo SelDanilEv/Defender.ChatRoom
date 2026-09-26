@@ -8,6 +8,9 @@ namespace Defender.ChatRoom.Services;
 
 public class SignalingService
 {
+    public const int MinimumClientProtocol = 2;
+    public const string ClientOutdatedErrorCode = "client-outdated";
+
     private readonly RoomService _roomService;
     private readonly WebSocketConnectionService _connectionService;
     private readonly ChallengeService _challengeService;
@@ -162,6 +165,12 @@ public class SignalingService
             return;
         }
 
+        if (!IsSupportedClientProtocol(data))
+        {
+            await RejectOutdatedClientAsync(ws);
+            return;
+        }
+
         if (!string.IsNullOrEmpty(_roomPassphraseHash))
         {
             await _messageService.SendMessageAsync(ws, new
@@ -181,6 +190,12 @@ public class SignalingService
             || !TryGetOptionalString(data, "response", out var providedResponse))
         {
             await SendErrorAsync(ws, "Invalid join payload");
+            return;
+        }
+
+        if (!IsSupportedClientProtocol(data))
+        {
+            await RejectOutdatedClientAsync(ws);
             return;
         }
 
@@ -224,6 +239,24 @@ public class SignalingService
         }
 
         await CompleteJoinAsync(connectionId, ws, name, muted);
+    }
+
+    private static bool IsSupportedClientProtocol(JsonElement data)
+    {
+        return data.TryGetProperty("protocol", out var protocolProp)
+            && protocolProp.ValueKind == JsonValueKind.Number
+            && protocolProp.TryGetInt32(out var protocol)
+            && protocol >= MinimumClientProtocol;
+    }
+
+    private Task RejectOutdatedClientAsync(WebSocket ws)
+    {
+        return _messageService.SendMessageAsync(ws, new
+        {
+            type = "join-error",
+            code = ClientOutdatedErrorCode,
+            message = "The app was updated. Please reload the page."
+        });
     }
 
     private async Task CompleteJoinAsync(string connectionId, WebSocket ws, string? name, bool muted)
