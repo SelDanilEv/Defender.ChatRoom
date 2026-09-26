@@ -233,7 +233,7 @@ Error responses: `{ type: "error", message: "..." }` for invalid JSON, missing t
 ### 5.3 RoomComponent — Lifecycle
 
 1. **ngOnInit**: Initialize RoomStateService from `history.state`, cleanup peers, connect WebSocket, request mic (if permission already granted), start local track monitoring
-2. **messageEffect**: Subscribes to `WebSocketService.messages$`; each message → `onSignalingMessage`
+2. **messageSubscription**: Plain RxJS subscription to `WebSocketService.messages$`; every message → `onSignalingMessage` in arrival order. Do not route messages through a signal/effect: the app is zoneless, so bursts (offer + ICE) coalesce into the last value and the offer is lost.
 3. **microphoneEffect**: When mic granted + WS connected + not processing join:
    - If awaiting challenge → `sendJoinResponse()`
    - Else → `sendJoinMessage()`

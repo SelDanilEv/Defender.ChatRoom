@@ -350,6 +350,32 @@ describe('RoomComponent reconnect handling', () => {
     expect(peerOrchestratorMock.processPendingPeers).toHaveBeenCalledTimes(1);
   });
 
+  it('signalingBurst_ProcessesEveryMessageInOrderWithoutCoalescing', async () => {
+    signalingMock.handleMessage.calls.reset();
+    const offer = { type: 'offer', fromId: 'peer-2', sdp: '{"type":"offer"}' };
+    const firstIce = { type: 'ice', fromId: 'peer-2', candidate: '{"candidate":"a"}' };
+    const secondIce = { type: 'ice', fromId: 'peer-2', candidate: '{"candidate":"b"}' };
+
+    messages$.next(offer);
+    messages$.next(firstIce);
+    messages$.next(secondIce);
+    TestBed.tick();
+    await Promise.resolve();
+
+    const handled = signalingMock.handleMessage.calls.allArgs().map((args: unknown[]) => args[0]);
+    expect(handled).toEqual([offer, firstIce, secondIce]);
+  });
+
+  it('destroy_StopsProcessingSignalingMessages', () => {
+    component.ngOnDestroy();
+    signalingMock.handleMessage.calls.reset();
+
+    messages$.next({ type: 'ice', fromId: 'peer-2', candidate: '{"candidate":"a"}' });
+    TestBed.tick();
+
+    expect(signalingMock.handleMessage).not.toHaveBeenCalled();
+  });
+
   it('passphraseReconnect_WaitsForServerChallengeThenUsesRetainedPassphrase', async () => {
     roomStateMock.getPassphrase.and.returnValue('secret');
     roomStateMock.getAwaitingChallenge.and.returnValue(false);

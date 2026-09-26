@@ -10,7 +10,6 @@ import {
 import { Router } from '@angular/router';
 import { CommonModule } from '@angular/common';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
-import { toSignal } from '@angular/core/rxjs-interop';
 import { filter, Subscription } from 'rxjs';
 
 import { LanguageSelectorComponent } from '../components/language-selector/language-selector.component';
@@ -81,15 +80,9 @@ export class RoomComponent implements OnInit, OnDestroy {
     return this.speakingDetector.isSpeaking(id)();
   }
 
-  private readonly messageSubscription = toSignal(
-    this.ws.messages$.pipe(filter((m): m is SignalingMessage => !!m)),
-    { initialValue: null }
-  );
-
-  private readonly messageEffect = effect(() => {
-    const msg = this.messageSubscription();
-    if (msg) void this.onSignalingMessage(msg);
-  });
+  private readonly messageSubscription: Subscription = this.ws.messages$
+    .pipe(filter((m): m is SignalingMessage => !!m))
+    .subscribe(msg => void this.onSignalingMessage(msg));
 
   private readonly rejoinSubscription: Subscription = this.ws.rejoinRequired$.subscribe(() => {
     this.handleRejoinRequired();
@@ -160,6 +153,7 @@ export class RoomComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.messageSubscription.unsubscribe();
     this.rejoinSubscription.unsubscribe();
     this.microphoneTrackEndedSubscription.unsubscribe();
     this.terminalIssueSubscription.unsubscribe();
