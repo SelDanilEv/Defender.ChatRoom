@@ -7,6 +7,7 @@ import { PeerConnectionService } from './peer-connection.service';
 import { RoomStateService } from './room-state.service';
 import { AudioService } from './audio.service';
 import { CryptoService } from './crypto.service';
+import { SIGNALING_PROTOCOL_VERSION } from '../models/signaling';
 
 describe('SignalingHandlerService', () => {
   let service: SignalingHandlerService;
@@ -169,6 +170,47 @@ describe('SignalingHandlerService', () => {
       '{"type":"answer","sdp":"v=0"}'
     );
     expect(peerConnectionMock.handleIce).toHaveBeenCalledWith('remote-2', '{"candidate":"abc"}');
+  });
+
+  it('joinErrorClientOutdated_CleansUpAndRequestsReload', async () => {
+    const onCleanup = jasmine.createSpy('onCleanup');
+
+    const outcome = await service.handleMessage(
+      { type: 'join-error', code: 'client-outdated', message: 'The app was updated.' },
+      { onCreatePeer: jasmine.createSpy('onCreatePeer'), onCleanup }
+    );
+
+    expect(onCleanup).toHaveBeenCalledTimes(1);
+    expect(outcome).toEqual({ action: 'reload' });
+  });
+
+  it('joinErrorWithoutCode_NavigatesHomeWithServerMessage', async () => {
+    const outcome = await service.handleMessage(
+      { type: 'join-error', message: 'Invalid passphrase' },
+      { onCreatePeer: jasmine.createSpy('onCreatePeer'), onCleanup: jasmine.createSpy('onCleanup') }
+    );
+
+    expect(outcome).toEqual({ action: 'navigate', path: '/', state: { message: 'Invalid passphrase' }, delayMs: 2000 });
+  });
+
+  it('sendJoin_IncludesSignalingProtocolVersion', () => {
+    service.sendJoin('Alice', true);
+
+    expect(wsMock.sendMessage).toHaveBeenCalledWith({
+      type: 'join',
+      name: 'Alice',
+      muted: true,
+      protocol: SIGNALING_PROTOCOL_VERSION,
+    });
+  });
+
+  it('sendJoinResponse_IncludesSignalingProtocolVersion', async () => {
+    await service.sendJoinResponse('Alice', false, 'secret', 'challenge');
+
+    expect(wsMock.sendMessage).toHaveBeenCalledWith(jasmine.objectContaining({
+      type: 'join-response',
+      protocol: SIGNALING_PROTOCOL_VERSION,
+    }));
   });
 
   it('delayedChallengeResponse_DoesNotSendAfterSessionChanges', async () => {

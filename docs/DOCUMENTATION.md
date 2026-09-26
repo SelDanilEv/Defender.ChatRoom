@@ -247,7 +247,7 @@ sequenceDiagram
 | `join` | C→S | Join room (no passphrase). |
 | `join-response` | C→S | Join with passphrase proof: `sha256(sha256(passphrase) + challenge)`. |
 | `joined` | S→C | Confirm join; includes `selfId` and current `participants`. |
-| `join-error` | S→C | Invalid passphrase or missing challenge. |
+| `join-error` | S→C | Invalid passphrase, missing challenge, or `code: "client-outdated"` when `join`/`join-response` lacks `protocol` >= `SignalingService.MinimumClientProtocol`. |
 | `participant-joined` | S→C | New participant; others create peer connection. |
 | `participant-left` | S→C | Someone left; remove peer. |
 | `participant-mute` | S→C | Mute state change. |

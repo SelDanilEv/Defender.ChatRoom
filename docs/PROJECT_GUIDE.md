@@ -191,8 +191,8 @@ trigger target lookup or relay.
 
 | type | Handler | Notes |
 |------|----------|-------|
-| `join` | HandleJoinAsync | Rejects if passphrase configured |
-| `join-response` | HandleJoinResponseAsync | Validates challenge response; then CompleteJoinAsync |
+| `join` | HandleJoinAsync | Rejects outdated clients (`protocol` < `MinimumClientProtocol`), rejects if passphrase configured |
+| `join-response` | HandleJoinResponseAsync | Rejects outdated clients, validates challenge response; then CompleteJoinAsync |
 | `leave` | HandleLeave | Remove from room, broadcast participant-left |
 | `heartbeat` | — | Updates LastSeen |
 | `mute` | HandleMuteAsync | Updates mute state, broadcasts participant-mute |
@@ -320,8 +320,8 @@ All messages are JSON with `type` field.
 
 | type | Fields | Purpose |
 |-----|--------|---------|
-| join | name?, muted? | Join (no passphrase) |
-| join-response | name?, muted?, response | Join with passphrase proof |
+| join | name?, muted?, protocol | Join (no passphrase) |
+| join-response | name?, muted?, protocol, response | Join with passphrase proof |
 | leave | — | Leave room |
 | heartbeat | — | Keep-alive |
 | mute | muted | Update mute state |
@@ -335,7 +335,7 @@ All messages are JSON with `type` field.
 |-----|--------|---------|
 | challenge | challenge | One-time challenge (passphrase mode) |
 | joined | selfId, participants[] | Join confirmed |
-| join-error | message | Invalid join |
+| join-error | message, code? | Invalid join; `code: "client-outdated"` makes the client reload once to fetch the new bundle |
 | participant-joined | id, name, muted | New participant |
 | participant-left | id, reason | Someone left (reason: left, disconnect, reconnected) |
 | participant-mute | id, muted | Mute change |
@@ -343,6 +343,12 @@ All messages are JSON with `type` field.
 | answer | fromId, sdp | Incoming answer |
 | ice | fromId, candidate | ICE candidate |
 | kicked | reason | Kicked (inactivity, room_reset) |
+
+**Client protocol gate**: a browser tab opened before a deploy keeps running the old bundle. The client
+sends `protocol` (`SIGNALING_PROTOCOL_VERSION` in `frontend/src/app/models/signaling.ts`) with `join` and
+`join-response`; the backend rejects anything below `SignalingService.MinimumClientProtocol` with
+`join-error` `code: "client-outdated"`, and the client reloads once (`AppReloadService`). Bump both
+constants together when a client-side signaling fix must not coexist with older tabs.
 | error | message | Generic error |
 
 ### Raw Protocol

@@ -14,6 +14,7 @@ import { RoomStateService } from '../services/room-state.service';
 import { SignalingHandlerService } from '../services/signaling-handler.service';
 import { SpeakingDetectorService } from '../services/speaking-detector.service';
 import { WebSocketService } from '../services/websocket.service';
+import { AppReloadService } from '../services/app-reload.service';
 
 describe('RoomComponent reconnect handling', () => {
   let component: RoomComponent;
@@ -29,6 +30,7 @@ describe('RoomComponent reconnect handling', () => {
   let signalingMock: any;
   let roomStateMock: any;
   let routerMock: jasmine.SpyObj<Router>;
+  let appReloadMock: jasmine.SpyObj<AppReloadService>;
   let granted: ReturnType<typeof signal<boolean>>;
   let localStream: MediaStream;
   let localTrack: MediaStreamTrack;
@@ -156,6 +158,8 @@ describe('RoomComponent reconnect handling', () => {
     healthMonitorMock.localIssue = signal<string | null>(null).asReadonly();
 
     routerMock = jasmine.createSpyObj<Router>('Router', ['navigate']);
+    appReloadMock = jasmine.createSpyObj<AppReloadService>('AppReloadService', ['reloadOnceForLatestVersion']);
+    appReloadMock.reloadOnceForLatestVersion.and.returnValue(true);
 
     TestBed.configureTestingModule({
       providers: [
@@ -169,6 +173,7 @@ describe('RoomComponent reconnect handling', () => {
         { provide: PeerConnectionService, useValue: peerConnectionMock },
         { provide: RoomStateService, useValue: roomStateMock },
         { provide: HealthMonitorService, useValue: healthMonitorMock },
+        { provide: AppReloadService, useValue: appReloadMock },
       ],
     });
 
@@ -364,6 +369,32 @@ describe('RoomComponent reconnect handling', () => {
 
     const handled = signalingMock.handleMessage.calls.allArgs().map((args: unknown[]) => args[0]);
     expect(handled).toEqual([offer, firstIce, secondIce]);
+  });
+
+  it('clientOutdatedOutcome_ReloadsAppWithoutNavigating', async () => {
+    signalingMock.handleMessage.and.resolveTo({ action: 'reload' });
+    routerMock.navigate.calls.reset();
+
+    messages$.next({ type: 'join-error', code: 'client-outdated' });
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(appReloadMock.reloadOnceForLatestVersion).toHaveBeenCalledTimes(1);
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+  });
+
+  it('clientOutdatedOutcome_AfterReloadAlreadyTried_NavigatesHomeWithMessage', async () => {
+    signalingMock.handleMessage.and.resolveTo({ action: 'reload' });
+    appReloadMock.reloadOnceForLatestVersion.and.returnValue(false);
+    routerMock.navigate.calls.reset();
+
+    messages$.next({ type: 'join-error', code: 'client-outdated' });
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(routerMock.navigate).toHaveBeenCalledWith(['/'], { state: { message: 'room.clientOutdated' } });
   });
 
   it('destroy_StopsProcessingSignalingMessages', () => {

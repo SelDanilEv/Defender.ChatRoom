@@ -26,6 +26,7 @@ import { HealthMonitorService } from '../services/health-monitor.service';
 import { SignalingHandlerService } from '../services/signaling-handler.service';
 import { PeerOrchestratorService } from '../services/peer-orchestrator.service';
 import { SpeakingDetectorService } from '../services/speaking-detector.service';
+import { AppReloadService } from '../services/app-reload.service';
 import { SELF_PARTICIPANT_ID, type SignalingMessage } from '../models/signaling';
 
 @Component({
@@ -54,6 +55,7 @@ export class RoomComponent implements OnInit, OnDestroy {
   protected readonly peerConnection = inject(PeerConnectionService);
   protected readonly roomState = inject(RoomStateService);
   private readonly speakingDetector = inject(SpeakingDetectorService);
+  private readonly appReload = inject(AppReloadService);
 
   private clientId = '';
   private joinHandled = false;
@@ -237,9 +239,17 @@ export class RoomComponent implements OnInit, OnDestroy {
           this.toastTimeout = null;
         }, outcome.duration);
         break;
+      case 'reload':
+        this.reloadOutdatedClient();
+        break;
       default:
         break;
     }
+  }
+
+  private reloadOutdatedClient(): void {
+    if (this.appReload.reloadOnceForLatestVersion()) return;
+    this.router.navigate(['/'], { state: { message: this.translate.instant('room.clientOutdated') } });
   }
 
   private readonly userGestureHandler = (): void => {

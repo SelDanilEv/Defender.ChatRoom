@@ -5,12 +5,18 @@ import { PeerConnectionService } from "./peer-connection.service";
 import { RoomStateService } from "./room-state.service";
 import { AudioService } from "./audio.service";
 import { CryptoService } from "./crypto.service";
-import type { SignalingMessage, ParticipantInfo } from "../models/signaling";
+import {
+  CLIENT_OUTDATED_ERROR_CODE,
+  SIGNALING_PROTOCOL_VERSION,
+  type SignalingMessage,
+  type ParticipantInfo,
+} from "../models/signaling";
 
 export type SignalingOutcome =
   | { action: "none" }
   | { action: "navigate"; path: string; state?: unknown; delayMs?: number }
   | { action: "toast"; message: string; duration: number }
+  | { action: "reload" }
   | { action: "cleanup" };
 
 export interface SignalingHandlerDeps {
@@ -114,6 +120,12 @@ export class SignalingHandlerService {
     message: SignalingMessage,
     deps: SignalingHandlerDeps,
   ): SignalingOutcome {
+    if (this.getString(message, "code") === CLIENT_OUTDATED_ERROR_CODE) {
+      this.debug("join-error-client-outdated", {});
+      deps.onCleanup();
+      return { action: "reload" };
+    }
+
     const errorMsg = this.getString(
       message,
       "message",
@@ -279,7 +291,12 @@ export class SignalingHandlerService {
   }
 
   sendJoin(displayName: string, muted: boolean): void {
-    this.ws.sendMessage({ type: "join", name: displayName, muted });
+    this.ws.sendMessage({
+      type: "join",
+      name: displayName,
+      muted,
+      protocol: SIGNALING_PROTOCOL_VERSION,
+    });
   }
 
   async sendJoinResponse(
@@ -296,6 +313,7 @@ export class SignalingHandlerService {
       type: "join-response",
       name: displayName,
       muted,
+      protocol: SIGNALING_PROTOCOL_VERSION,
       response,
     });
     return true;
