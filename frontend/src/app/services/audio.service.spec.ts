@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 
+import { SELF_PARTICIPANT_ID } from '../models/signaling';
 import { AudioService } from './audio.service';
 import { PeerConnectionService } from './peer-connection.service';
 import { SpeakingDetectorService } from './speaking-detector.service';
@@ -50,6 +51,14 @@ function createStream(initialTracks: MediaStreamTrack[]): MediaStream {
   } as unknown as MediaStream;
 }
 
+function setNavigatorIdentity(userAgent: string, platform: string, maxTouchPoints: number): void {
+  Object.defineProperties(navigator, {
+    userAgent: { configurable: true, value: userAgent },
+    platform: { configurable: true, value: platform },
+    maxTouchPoints: { configurable: true, value: maxTouchPoints },
+  });
+}
+
 class FakeAudioContext {
   static instances: FakeAudioContext[] = [];
 
@@ -93,6 +102,7 @@ describe('AudioService', () => {
   let getUserMedia: jasmine.Spy;
   let originalGetUserMedia: MediaDevices['getUserMedia'];
   let originalAudioContext: typeof AudioContext | undefined;
+  let originalNavigatorDescriptors: Map<string, PropertyDescriptor | undefined>;
 
   beforeEach(() => {
     peerConnectionMock = {
@@ -118,6 +128,12 @@ describe('AudioService', () => {
     originalAudioContext = (window as unknown as { AudioContext?: typeof AudioContext }).AudioContext;
     (window as unknown as { AudioContext: typeof AudioContext }).AudioContext =
       FakeAudioContext as unknown as typeof AudioContext;
+    originalNavigatorDescriptors = new Map(
+      ['userAgent', 'platform', 'maxTouchPoints'].map(property => [
+        property,
+        Object.getOwnPropertyDescriptor(navigator, property),
+      ])
+    );
     originalGetUserMedia = navigator.mediaDevices.getUserMedia;
     getUserMedia = jasmine.createSpy('getUserMedia');
     Object.defineProperty(navigator, 'mediaDevices', {
@@ -133,6 +149,10 @@ describe('AudioService', () => {
       value: { getUserMedia: originalGetUserMedia },
     });
     (window as unknown as { AudioContext?: typeof AudioContext }).AudioContext = originalAudioContext;
+    originalNavigatorDescriptors.forEach((descriptor, property) => {
+      if (descriptor) Object.defineProperty(navigator, property, descriptor);
+      else Reflect.deleteProperty(navigator, property);
+    });
   });
 
   it('toggles mute by flipping local track enabled flag', () => {
@@ -226,6 +246,160 @@ describe('AudioService', () => {
     expect(FakeAudioContext.instances[0].source.connect).toHaveBeenCalledTimes(1);
     expect(FakeAudioContext.instances[0].gain.connect).toHaveBeenCalledTimes(1);
     expect(processedTrack?.readyState).toBe('live');
+  });
+
+  it('iosCapture_UsesRawTrackWhenAudioContextConstructionFails', async () => {
+    setNavigatorIdentity('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 'iPhone', 5);
+    const rawTrack = createTrack('raw');
+    const rawStream = createStream([rawTrack]);
+    getUserMedia.and.resolveTo(rawStream);
+    const audioContextConstructor = spyOn(window, 'AudioContext').and.callFake(() => {
+      throw new Error('AudioContext unavailable');
+    });
+    speakingDetectorMock.attach.and.callFake(() => {
+      throw new Error('Audio analysis unavailable');
+    });
+
+    const result = await service.requestMicrophoneAccess();
+
+    expect(result).toBeTrue();
+    expect(service.microphoneGranted$()).toBeTrue();
+    expect(service.getLocalStream()).toBe(rawStream);
+    expect(service.getLocalAudioTrack()).toBe(rawTrack);
+    expect(audioContextConstructor).not.toHaveBeenCalled();
+    expect(peerConnectionMock.replaceLocalTrack).toHaveBeenCalledOnceWith(rawTrack, rawTrack);
+    expect(speakingDetectorMock.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it('ipadOSDesktopMode_UsesRawTrackWithTouchNavigationIdentity', async () => {
+    setNavigatorIdentity(
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15',
+      'MacIntel',
+      5
+    );
+    const rawTrack = createTrack('raw');
+    const rawStream = createStream([rawTrack]);
+    getUserMedia.and.resolveTo(rawStream);
+
+    const result = await service.requestMicrophoneAccess();
+
+    expect(result).toBeTrue();
+    expect(service.getLocalStream()).toBe(rawStream);
+    expect(service.getLocalAudioTrack()).toBe(rawTrack);
+    expect(peerConnectionMock.replaceLocalTrack).toHaveBeenCalledOnceWith(rawTrack, rawTrack);
+  });
+
+  it('androidCapture_UsesRawTrackWhenAudioContextIsSuspended', async () => {
+    setNavigatorIdentity('Mozilla/5.0 (Linux; Android 15; Pixel 9)', 'Linux armv8l', 5);
+    const rawTrack = createTrack('raw');
+    const rawStream = createStream([rawTrack]);
+    getUserMedia.and.resolveTo(rawStream);
+    const suspendedContext = new FakeAudioContext('suspended');
+    suspendedContext.resume.and.rejectWith(new Error('resume failed'));
+    const audioContextConstructor = spyOn(window, 'AudioContext').and.returnValue(
+      suspendedContext as unknown as AudioContext
+    );
+
+    const result = await service.requestMicrophoneAccess();
+
+    expect(result).toBeTrue();
+    expect(service.getLocalStream()).toBe(rawStream);
+    expect(service.getLocalAudioTrack()).toBe(rawTrack);
+    expect(audioContextConstructor).not.toHaveBeenCalled();
+    expect(suspendedContext.resume).not.toHaveBeenCalled();
+    expect(peerConnectionMock.replaceLocalTrack).toHaveBeenCalledOnceWith(rawTrack, rawTrack);
+  });
+
+  it('mobileTrack_MutesAndCleansUpRawOutgoingCaptureOnce', async () => {
+    setNavigatorIdentity('Mozilla/5.0 (Linux; Android 15; Pixel 9)', 'Linux armv8l', 5);
+    const rawTrack = createTrack('raw');
+    getUserMedia.and.resolveTo(createStream([rawTrack]));
+
+    const result = await service.requestMicrophoneAccess();
+    service.toggleMute();
+
+    expect(result).toBeTrue();
+    expect(service.getLocalAudioTrack()).toBe(rawTrack);
+    expect(rawTrack.enabled).toBeFalse();
+    expect(peerConnectionMock.replaceLocalTrack).toHaveBeenCalledOnceWith(rawTrack, rawTrack);
+
+    service.cleanup();
+    service.cleanup();
+
+    expect(rawTrack.stop).toHaveBeenCalledTimes(1);
+    expect(rawTrack.readyState).toBe('ended');
+    expect(service.getLocalAudioTrack()).toBeUndefined();
+    expect(service.getLocalStream()).toBeUndefined();
+    expect(service.microphoneGranted$()).toBeFalse();
+    expect(peerConnectionMock.replaceLocalTrack).toHaveBeenCalledTimes(1);
+    expect(speakingDetectorMock.detach).toHaveBeenCalledOnceWith(SELF_PARTICIPANT_ID);
+  });
+
+  it('mobileTrackEnded_ReacquiresAgainstPreviousSenderWithMutePreserved', async () => {
+    setNavigatorIdentity('Mozilla/5.0 (Linux; Android 15; Pixel 9)', 'Linux armv8l', 5);
+    const previousTrack = createTrack('previous-raw');
+    const previousStream = createStream([previousTrack]);
+    const replacementTrack = createTrack('replacement-raw');
+    const replacementStream = createStream([replacementTrack]);
+    getUserMedia.and.returnValues(Promise.resolve(previousStream), Promise.resolve(replacementStream));
+    let endedEvent: unknown;
+    service.microphoneTrackEnded$.subscribe(event => { endedEvent = event; });
+    peerConnectionMock.replaceLocalTrack.and.callFake(async (_previous: MediaStreamTrack, next: MediaStreamTrack) => {
+      if (next === replacementTrack) expect(next.enabled).toBeFalse();
+    });
+
+    await service.requestMicrophoneAccess();
+    service.toggleMute();
+    const endedHandler = previousTrack.onended;
+    Object.defineProperty(previousTrack, 'readyState', { configurable: true, value: 'ended' });
+    endedHandler?.call(previousTrack, new Event('ended'));
+
+    const recovered = await service.requestMicrophoneAccess();
+
+    expect(recovered).toBeTrue();
+    expect(peerConnectionMock.replaceLocalTrack.calls.allArgs()[1][0]).toBe(previousTrack);
+    expect(peerConnectionMock.replaceLocalTrack.calls.allArgs()[1][1]).toBe(replacementTrack);
+    expect(service.getIsMuted()).toBeTrue();
+    expect(replacementTrack.enabled).toBeFalse();
+    expect(service.getLocalStream()).toBe(previousStream);
+    expect(previousStream.getAudioTracks()).toEqual([replacementTrack]);
+    expect(endedEvent).toEqual({ track: previousTrack, recoverable: true });
+
+    service.cleanup();
+    expect(service.getLocalStream()).toBeUndefined();
+    expect(replacementTrack.stop).toHaveBeenCalledTimes(1);
+    expect(service.microphoneGranted$()).toBeFalse();
+  });
+
+  it('manualRecaptureAfterAudioResumeFailure_RetryUsesPreviousOutboundTrackAndMute', async () => {
+    const previousRawTrack = createTrack('previous-raw');
+    const replacementRawTrack = createTrack('replacement-raw');
+    getUserMedia.and.returnValues(
+      Promise.resolve(createStream([previousRawTrack])),
+      Promise.reject(new Error('capture failed')),
+      Promise.reject(new Error('fallback capture failed')),
+      Promise.resolve(createStream([replacementRawTrack]))
+    );
+
+    await service.requestMicrophoneAccess();
+    const previousOutboundTrack = service.getLocalAudioTrack();
+    service.toggleMute();
+    const context = service.getAudioContext() as unknown as FakeAudioContext;
+    context.state = 'suspended';
+    context.resume.and.rejectWith(new Error('resume failed'));
+    await service.resumeAudioContext();
+
+    expect(await service.requestMicrophoneAccess()).toBeFalse();
+    expect(service.getIsMuted()).toBeTrue();
+
+    const recovered = await service.requestMicrophoneAccess();
+    const replacementOutboundTrack = service.getLocalAudioTrack();
+
+    expect(recovered).toBeTrue();
+    expect(peerConnectionMock.replaceLocalTrack.calls.allArgs()[1][0]).toBe(previousOutboundTrack);
+    expect(peerConnectionMock.replaceLocalTrack.calls.allArgs()[1][1]).toBe(replacementOutboundTrack);
+    expect(replacementOutboundTrack?.enabled).toBeFalse();
+    expect(service.getIsMuted()).toBeTrue();
   });
 
   it('rawMicrophoneTrackEnded_ClearsResourcesAndStopsProcessedTrack', async () => {

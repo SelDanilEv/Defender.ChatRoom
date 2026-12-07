@@ -21,6 +21,7 @@ describe('RoomComponent reconnect handling', () => {
   let messages$: Subject<Record<string, unknown>>;
   let rejoinRequired$: Subject<void>;
   let rawTrackEnded$: Subject<void>;
+  let mobileTrackEnded$: Subject<{ track: MediaStreamTrack; recoverable: boolean }>;
   let terminalIssue$: Subject<string>;
   let wsMock: any;
   let audioMock: any;
@@ -32,6 +33,7 @@ describe('RoomComponent reconnect handling', () => {
   let routerMock: jasmine.SpyObj<Router>;
   let appReloadMock: jasmine.SpyObj<AppReloadService>;
   let granted: ReturnType<typeof signal<boolean>>;
+  let participants: ReturnType<typeof signal<any[]>>;
   let localStream: MediaStream;
   let localTrack: MediaStreamTrack;
 
@@ -39,8 +41,10 @@ describe('RoomComponent reconnect handling', () => {
     messages$ = new Subject<Record<string, unknown>>();
     rejoinRequired$ = new Subject<void>();
     rawTrackEnded$ = new Subject<void>();
+    mobileTrackEnded$ = new Subject<{ track: MediaStreamTrack; recoverable: boolean }>();
     terminalIssue$ = new Subject<string>();
     granted = signal(false);
+    participants = signal<any[]>([]);
     localTrack = { readyState: 'live', onended: null } as unknown as MediaStreamTrack;
     localStream = { getAudioTracks: () => [localTrack] } as unknown as MediaStream;
 
@@ -65,6 +69,7 @@ describe('RoomComponent reconnect handling', () => {
     audioMock = jasmine.createSpyObj<any>('AudioService', [
       'getLocalStream',
       'getLocalAudioTrack',
+      'isRawCaptureTrack',
       'cleanup',
       'requestMicrophoneAccess',
       'toggleMute',
@@ -78,6 +83,7 @@ describe('RoomComponent reconnect handling', () => {
     audioMock.isMuted$ = signal(false).asReadonly();
     audioMock.volume$ = signal(100).asReadonly();
     audioMock.micLevel$ = signal(100).asReadonly();
+    audioMock.micGainAvailable$ = signal(false).asReadonly();
     audioMock.getLocalStream.and.returnValue(localStream);
     audioMock.getLocalAudioTrack.and.returnValue(localTrack);
     audioMock.requestMicrophoneAccess.and.resolveTo(true);
@@ -89,7 +95,7 @@ describe('RoomComponent reconnect handling', () => {
       'resumeRemoteAudio',
       'getParticipants',
     ]);
-    peerConnectionMock.participants$ = signal([]).asReadonly();
+    peerConnectionMock.participants$ = participants.asReadonly();
     peerConnectionMock.getParticipants.and.returnValue([]);
     peerConnectionMock.resumeRemoteAudio.and.resolveTo();
 
@@ -104,6 +110,7 @@ describe('RoomComponent reconnect handling', () => {
     realAudioService = new AudioService(peerConnectionMock, speakingDetectorMock);
     audioMock.microphoneTrackEnded$ = merge(
       rawTrackEnded$.asObservable(),
+      mobileTrackEnded$.asObservable(),
       realAudioService.microphoneTrackEnded$
     );
 
@@ -124,6 +131,7 @@ describe('RoomComponent reconnect handling', () => {
     let passphrase = '';
     let selfId = '';
     let awaitingChallenge = false;
+    let isLeaving = false;
     roomStateMock = jasmine.createSpyObj<any>('RoomStateService', [
       'initialize',
       'getDisplayName',
@@ -148,7 +156,8 @@ describe('RoomComponent reconnect handling', () => {
     roomStateMock.setSelfId.and.callFake((id: string) => { selfId = id; });
     roomStateMock.getAwaitingChallenge.and.callFake(() => awaitingChallenge);
     roomStateMock.setAwaitingChallenge.and.callFake((value: boolean) => { awaitingChallenge = value; });
-    roomStateMock.getIsLeaving.and.returnValue(false);
+    roomStateMock.getIsLeaving.and.callFake(() => isLeaving);
+    roomStateMock.setIsLeaving.and.callFake((value: boolean) => { isLeaving = value; });
     roomStateMock.getErrorMessage.and.returnValue('');
 
     const healthMonitorMock = jasmine.createSpyObj<any>('HealthMonitorService', [
@@ -309,6 +318,112 @@ describe('RoomComponent reconnect handling', () => {
 
     expect(dropCurrentUser).toHaveBeenCalledTimes(1);
     expect(processedTrack.onended).toBeNull();
+  });
+
+  it('directCaptureTrack_KeepsAudioServiceOnendedHandler', () => {
+    const audioServiceHandler = () => {};
+    localTrack.onended = audioServiceHandler;
+    audioMock.getLocalStream.and.returnValue(localStream);
+    audioMock.getLocalAudioTrack.and.returnValue(localTrack);
+    audioMock.isRawCaptureTrack.and.returnValue(true);
+
+    (component as any).setupLocalTrackMonitoring();
+
+    expect(localTrack.onended).toBe(audioServiceHandler);
+  });
+
+  it('mobileTrackEnd_WaitsForForegroundAndKeepsRemoteAudioAlive', async () => {
+    const visibility = spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
+    const remoteStream = new MediaStream();
+    const remoteAudio = document.createElement('audio');
+    remoteAudio.srcObject = remoteStream;
+    spyOn(remoteAudio, 'pause');
+    const peerConnection = { close: jasmine.createSpy('peerConnection.close') };
+    const participant = { id: 'peer-1', name: 'Bob', muted: false, peerConnection, audioElement: remoteAudio };
+    participants.set([participant]);
+    peerConnectionMock.cleanup.calls.reset();
+    audioMock.cleanup.calls.reset();
+
+    let resolveRecovery!: (recovered: boolean) => void;
+    audioMock.requestMicrophoneAccess.and.returnValue(new Promise<boolean>(resolve => {
+      resolveRecovery = resolve;
+    }));
+    mobileTrackEnded$.next({ track: localTrack, recoverable: true });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(audioMock.requestMicrophoneAccess).not.toHaveBeenCalled();
+    expect(peerConnectionMock.cleanup).not.toHaveBeenCalled();
+    expect(participants()).toEqual([participant]);
+    expect(remoteAudio.srcObject).toBe(remoteStream);
+    expect(remoteAudio.pause).not.toHaveBeenCalled();
+
+    visibility.and.returnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(1);
+
+    resolveRecovery(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(peerConnectionMock.cleanup).not.toHaveBeenCalled();
+    expect(remoteAudio.srcObject).toBe(remoteStream);
+    expect(remoteAudio.pause).not.toHaveBeenCalled();
+  });
+
+  it('mobileTrackInterrupted_RejoinWaitsForForegroundRecovery', async () => {
+    const visibility = spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
+    (component as any).joinHandled = true;
+    (component as any).joinSent = true;
+    audioMock.getLocalStream.and.returnValue(undefined);
+    granted.set(false);
+    signalingMock.sendJoin.calls.reset();
+    let resolveRecovery!: (recovered: boolean) => void;
+    audioMock.requestMicrophoneAccess.and.returnValue(new Promise<boolean>(resolve => {
+      resolveRecovery = resolve;
+    }));
+
+    mobileTrackEnded$.next({ track: localTrack, recoverable: true });
+    rejoinRequired$.next();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(audioMock.cleanup).not.toHaveBeenCalled();
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+    expect(audioMock.requestMicrophoneAccess).not.toHaveBeenCalled();
+
+    visibility.and.returnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(1);
+
+    audioMock.getLocalStream.and.returnValue(localStream);
+    granted.set(true);
+    resolveRecovery(true);
+    TestBed.tick();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signalingMock.sendJoin).toHaveBeenCalledOnceWith('Alice', false);
+  });
+
+  it('leaveRoom_CleansAudioBeforePendingRecoveryCanResolve', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+    let resolveRecovery!: (recovered: boolean) => void;
+    const recovery = new Promise<boolean>(resolve => { resolveRecovery = resolve; });
+    audioMock.requestMicrophoneAccess.and.returnValue(recovery);
+    mobileTrackEnded$.next({ track: localTrack, recoverable: true });
+    expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(1);
+    roomStateMock.getSelfId.and.returnValue('client-1');
+    audioMock.cleanup.calls.reset();
+
+    const leaving = (component as any).leaveRoom() as Promise<void>;
+
+    expect(audioMock.cleanup).toHaveBeenCalledTimes(1);
+    resolveRecovery(true);
+    await leaving;
+    await Promise.resolve();
+
+    expect(routerMock.navigate).toHaveBeenCalledWith(['/']);
   });
 
   it('passphraseChallenge_WaitsForMicrophoneBeforeJoinResponse', async () => {

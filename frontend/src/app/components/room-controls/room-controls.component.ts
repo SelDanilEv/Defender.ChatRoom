@@ -34,21 +34,23 @@ import { TranslateModule } from '@ngx-translate/core';
         </div>
       </div>
       
-      <div class="volume-control">
-        <label>{{ 'room.micLevel' | translate }}</label>
-        <input 
-          type="range" 
-          min="0" 
-          max="100" 
-          [value]="micLevel()"
-          (input)="onMicLevelChange($event)"
-        />
-        <div class="volume-value">
-          <span>0%</span>
-          <span>{{ micLevel() }}%</span>
-          <span>100%</span>
+      @if (micGainAvailable()) {
+        <div class="volume-control">
+          <label>{{ 'room.micLevel' | translate }}</label>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            [value]="micLevel()"
+            (input)="onMicLevelChange($event)"
+          />
+          <div class="volume-value">
+            <span>0%</span>
+            <span>{{ micLevel() }}%</span>
+            <span>100%</span>
+          </div>
         </div>
-      </div>
+      }
       
       <button class="control-button control-button-leave" (click)="leaveRoom.emit()">
         <span class="button-icon">🚪</span>
@@ -61,6 +63,7 @@ export class RoomControlsComponent {
   isMuted = input.required<boolean>();
   volume = input.required<number>();
   micLevel = input.required<number>();
+  micGainAvailable = input.required<boolean>();
 
   toggleMute = output<void>();
   volumeChange = output<number>();

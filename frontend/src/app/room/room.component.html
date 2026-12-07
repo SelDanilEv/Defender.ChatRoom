@@ -56,6 +56,7 @@
         [isMuted]="audio.isMuted$()"
         [volume]="audio.volume$()"
         [micLevel]="audio.micLevel$()"
+        [micGainAvailable]="audio.micGainAvailable$()"
         (toggleMute)="onToggleMute()"
         (volumeChange)="onVolumeChange($event)"
         (micLevelChange)="onMicLevelChange($event)"

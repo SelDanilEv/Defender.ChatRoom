@@ -66,6 +66,10 @@ export class RoomComponent implements OnInit, OnDestroy {
   private challengeSubmissionToken = 0;
   private hasDroppedFromCall = false;
   private isCleaningUp = false;
+  private isDestroyed = false;
+  private interruptedMicrophoneTrack?: MediaStreamTrack;
+  private microphoneRecoveryInFlight = false;
+  private microphoneRecoveryToken = 0;
   private toastTimeout: ReturnType<typeof setTimeout> | null = null;
 
   protected readonly participantLeftToast = signal<string | null>(null);
@@ -90,10 +94,19 @@ export class RoomComponent implements OnInit, OnDestroy {
     this.handleRejoinRequired();
   });
 
-  private readonly microphoneTrackEndedSubscription: Subscription = this.audio.microphoneTrackEnded$.subscribe(() => {
-    if (this.isCleaningUp || this.roomState.getIsLeaving()) return;
+  private readonly microphoneTrackEndedSubscription: Subscription = this.audio.microphoneTrackEnded$.subscribe(event => {
+    if (this.isCleaningUp || this.isDestroyed || this.roomState.getIsLeaving()) return;
+    if (event?.recoverable) {
+      this.interruptedMicrophoneTrack = event.track;
+      if (document.visibilityState === 'visible') void this.recoverInterruptedMicrophone();
+      return;
+    }
     void this.dropCurrentUser('room.micTrackEnded');
   });
+
+  private readonly visibilityChangeHandler = (): void => {
+    if (document.visibilityState === 'visible') void this.recoverInterruptedMicrophone();
+  };
 
   private readonly terminalIssueSubscription: Subscription = this.ws.terminalIssue$.subscribe(issueKey => {
     void this.dropCurrentUser(issueKey);
@@ -142,6 +155,7 @@ export class RoomComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.roomGeneration++;
+    this.isDestroyed = false;
     const state = history.state as { displayName?: string; passphrase?: string };
     this.roomState.initialize(state?.displayName ?? '', state?.passphrase ?? '');
 
@@ -151,10 +165,15 @@ export class RoomComponent implements OnInit, OnDestroy {
 
     void this.autoRequestMicIfGranted();
     document.addEventListener('click', this.userGestureHandler, { passive: true });
+    document.addEventListener('visibilitychange', this.visibilityChangeHandler);
     this.setupLocalTrackMonitoring();
   }
 
   ngOnDestroy(): void {
+    this.isDestroyed = true;
+    this.microphoneRecoveryToken++;
+    this.interruptedMicrophoneTrack = undefined;
+    document.removeEventListener('visibilitychange', this.visibilityChangeHandler);
     this.messageSubscription.unsubscribe();
     this.rejoinSubscription.unsubscribe();
     this.microphoneTrackEndedSubscription.unsubscribe();
@@ -185,13 +204,8 @@ export class RoomComponent implements OnInit, OnDestroy {
 
   protected async leaveRoom(): Promise<void> {
     this.roomState.setIsLeaving(true);
-    const track = this.audio.getLocalAudioTrack();
-    if (track?.readyState !== 'ended') {
-      try {
-        track?.stop();
-      } catch {
-      }
-    }
+    this.cancelPendingMicrophoneRecovery();
+    this.audio.cleanup();
     await this.sendLeaveAndWait();
     this.cleanup();
     this.router.navigate(['/']);
@@ -273,6 +287,7 @@ export class RoomComponent implements OnInit, OnDestroy {
     this.isProcessingJoin = false;
     this.isSubmittingChallenge = false;
     if (!this.audio.getLocalStream()) {
+      if (this.interruptedMicrophoneTrack) return;
       if (completedInitialJoin) void this.dropCurrentUser('room.micTrackEnded');
       return;
     }
@@ -352,11 +367,52 @@ export class RoomComponent implements OnInit, OnDestroy {
 
   private setupLocalTrackMonitoring(): void {
     const track = this.audio.getLocalAudioTrack();
-    if (!track) return;
+    if (!track || this.audio.isRawCaptureTrack(track)) return;
     track.onended = () => {
       if (this.isCleaningUp || this.roomState.getIsLeaving()) return;
       void this.dropCurrentUser('room.micTrackEnded');
     };
+  }
+
+  private async recoverInterruptedMicrophone(): Promise<void> {
+    const interruptedTrack = this.interruptedMicrophoneTrack;
+    if (
+      !interruptedTrack ||
+      document.visibilityState !== 'visible' ||
+      this.isCleaningUp ||
+      this.isDestroyed ||
+      this.roomState.getIsLeaving() ||
+      this.microphoneRecoveryInFlight
+    ) return;
+
+    this.microphoneRecoveryInFlight = true;
+    const recoveryToken = ++this.microphoneRecoveryToken;
+    try {
+      const recovered = await this.audio.requestMicrophoneAccess();
+      if (
+        recoveryToken !== this.microphoneRecoveryToken ||
+        this.isCleaningUp ||
+        this.isDestroyed ||
+        this.roomState.getIsLeaving()
+      ) return;
+
+      if (!recovered) {
+        this.interruptedMicrophoneTrack = undefined;
+        await this.dropCurrentUser(this.audio.errorMessage$() || 'room.micTrackEnded');
+        return;
+      }
+
+      if (this.interruptedMicrophoneTrack === interruptedTrack) {
+        this.interruptedMicrophoneTrack = undefined;
+      }
+    } finally {
+      if (recoveryToken === this.microphoneRecoveryToken) this.microphoneRecoveryInFlight = false;
+    }
+  }
+
+  private cancelPendingMicrophoneRecovery(): void {
+    this.microphoneRecoveryToken++;
+    this.interruptedMicrophoneTrack = undefined;
   }
 
   private async sendLeaveAndWait(): Promise<void> {
@@ -372,6 +428,7 @@ export class RoomComponent implements OnInit, OnDestroy {
   private cleanup(): void {
     if (this.isCleaningUp) return;
     this.isCleaningUp = true;
+    this.cancelPendingMicrophoneRecovery();
     this.roomGeneration++;
     this.challengeSubmissionToken++;
     try {
@@ -403,6 +460,8 @@ export class RoomComponent implements OnInit, OnDestroy {
     this.challengeSubmissionToken++;
     this.hasDroppedFromCall = true;
     this.roomState.setIsLeaving(true);
+    this.cancelPendingMicrophoneRecovery();
+    this.audio.cleanup();
     await this.sendLeaveAndWait();
     this.cleanup();
     this.router.navigate(['/'], { state: { message: this.translate.instant(reasonKey) } });

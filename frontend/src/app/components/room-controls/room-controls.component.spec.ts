@@ -14,6 +14,7 @@ describe('RoomControlsComponent', () => {
     fixture.componentRef.setInput('isMuted', false);
     fixture.componentRef.setInput('volume', 50);
     fixture.componentRef.setInput('micLevel', 50);
+    fixture.componentRef.setInput('micGainAvailable', true);
     fixture.detectChanges();
     component = fixture.componentInstance;
   });
@@ -34,5 +35,18 @@ describe('RoomControlsComponent', () => {
     component.onMicLevelChange(event);
 
     expect(emitSpy).toHaveBeenCalledWith(77);
+  });
+
+  it('hidesMicGainSliderWhenUnavailable_LeavesMuteAndListeningVolumeControls', () => {
+    const fixture = TestBed.createComponent(RoomControlsComponent);
+    fixture.componentRef.setInput('isMuted', false);
+    fixture.componentRef.setInput('volume', 50);
+    fixture.componentRef.setInput('micLevel', 50);
+    fixture.componentRef.setInput('micGainAvailable', false);
+    fixture.detectChanges();
+
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('.control-button-mute')).not.toBeNull();
+    expect(element.querySelectorAll('.volume-control input[type="range"]').length).toBe(1);
   });
 });
