@@ -16,6 +16,10 @@
       [maxReconnectAttempts]="ws.getMaxReconnectAttempts()"
     ></app-connection-status>
 
+    @if (audio.microphoneSuspended$()) {
+      <div class="info" style="margin-bottom: 16px;">{{ 'room.micSuspended' | translate }}</div>
+    }
+
     @if (!audio.microphoneGranted$()) {
       <div class="info" style="margin-bottom: 24px;">
         <p style="margin-bottom: 16px;">{{ 'room.micRequired' | translate }}</p>

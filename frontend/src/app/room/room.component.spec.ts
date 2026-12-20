@@ -332,8 +332,8 @@ describe('RoomComponent reconnect handling', () => {
     expect(localTrack.onended).toBe(audioServiceHandler);
   });
 
-  it('mobileTrackEnd_WaitsForForegroundAndKeepsRemoteAudioAlive', async () => {
-    const visibility = spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
+  it('mobileTrackEnd_RecoversWhileHiddenAndKeepsRemoteAudioAlive', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
     const remoteStream = new MediaStream();
     const remoteAudio = document.createElement('audio');
     remoteAudio.srcObject = remoteStream;
@@ -349,17 +349,6 @@ describe('RoomComponent reconnect handling', () => {
       resolveRecovery = resolve;
     }));
     mobileTrackEnded$.next({ track: localTrack, recoverable: true });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(audioMock.requestMicrophoneAccess).not.toHaveBeenCalled();
-    expect(peerConnectionMock.cleanup).not.toHaveBeenCalled();
-    expect(participants()).toEqual([participant]);
-    expect(remoteAudio.srcObject).toBe(remoteStream);
-    expect(remoteAudio.pause).not.toHaveBeenCalled();
-
-    visibility.and.returnValue('visible');
-    document.dispatchEvent(new Event('visibilitychange'));
     document.dispatchEvent(new Event('visibilitychange'));
     expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(1);
 
@@ -367,17 +356,74 @@ describe('RoomComponent reconnect handling', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(peerConnectionMock.cleanup).not.toHaveBeenCalled();
+    expect(participants()).toEqual([participant]);
     expect(remoteAudio.srcObject).toBe(remoteStream);
     expect(remoteAudio.pause).not.toHaveBeenCalled();
+    expect(routerMock.navigate).not.toHaveBeenCalled();
   });
 
-  it('mobileTrackInterrupted_RejoinWaitsForForegroundRecovery', async () => {
-    const visibility = spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
+  it('mobileTrackEnd_RetriesOnVisibleAfterHiddenFailureAndDropsOnVisibleFailure', async () => {
+    jasmine.clock().install();
+    try {
+      const visibility = spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
+      audioMock.requestMicrophoneAccess.and.resolveTo(false);
+
+      mobileTrackEnded$.next({ track: localTrack, recoverable: true });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(1);
+      expect(routerMock.navigate).not.toHaveBeenCalled();
+
+      visibility.and.returnValue('visible');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(2);
+
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      expect(routerMock.navigate).toHaveBeenCalled();
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
+  it('mobileTrackEnd_RetriesWithBackoffWhileHiddenAndStopsAfterMaxAttempts', async () => {
+    jasmine.clock().install();
+    try {
+      spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
+      audioMock.requestMicrophoneAccess.and.resolveTo(false);
+      const flush = async () => { for (let i = 0; i < 4; i++) await Promise.resolve(); };
+
+      mobileTrackEnded$.next({ track: localTrack, recoverable: true });
+      await flush();
+      expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(1);
+
+      for (const [index, delay] of [2000, 4000, 8000, 16000, 30000].entries()) {
+        jasmine.clock().tick(delay - 1);
+        await flush();
+        expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(index + 1);
+        jasmine.clock().tick(1);
+        await flush();
+        expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(index + 2);
+      }
+
+      jasmine.clock().tick(120000);
+      await flush();
+      expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(6);
+      expect(routerMock.navigate).not.toHaveBeenCalled();
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
+  it('rejoinWhileMicrophoneInterrupted_SendsMutedJoinAndAnnouncesUnmuteAfterRecovery', async () => {
+    spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
     (component as any).joinHandled = true;
     (component as any).joinSent = true;
     audioMock.getLocalStream.and.returnValue(undefined);
     granted.set(false);
     signalingMock.sendJoin.calls.reset();
+    wsMock.sendMessage.calls.reset();
     let resolveRecovery!: (recovered: boolean) => void;
     audioMock.requestMicrophoneAccess.and.returnValue(new Promise<boolean>(resolve => {
       resolveRecovery = resolve;
@@ -385,17 +431,12 @@ describe('RoomComponent reconnect handling', () => {
 
     mobileTrackEnded$.next({ track: localTrack, recoverable: true });
     rejoinRequired$.next();
-    await Promise.resolve();
-    await Promise.resolve();
 
-    expect(audioMock.cleanup).not.toHaveBeenCalled();
+    expect(signalingMock.sendJoin).toHaveBeenCalledOnceWith('Alice', true);
+    expect(wsMock.startHeartbeat).toHaveBeenCalled();
     expect(routerMock.navigate).not.toHaveBeenCalled();
-    expect(audioMock.requestMicrophoneAccess).not.toHaveBeenCalled();
 
-    visibility.and.returnValue('visible');
-    document.dispatchEvent(new Event('visibilitychange'));
-    expect(audioMock.requestMicrophoneAccess).toHaveBeenCalledTimes(1);
-
+    roomStateMock.setSelfId('self-1');
     audioMock.getLocalStream.and.returnValue(localStream);
     granted.set(true);
     resolveRecovery(true);
@@ -403,7 +444,8 @@ describe('RoomComponent reconnect handling', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(signalingMock.sendJoin).toHaveBeenCalledOnceWith('Alice', false);
+    expect(signalingMock.sendJoin).toHaveBeenCalledTimes(1);
+    expect(wsMock.sendMessage).toHaveBeenCalledWith({ type: 'mute', muted: false });
   });
 
   it('leaveRoom_CleansAudioBeforePendingRecoveryCanResolve', async () => {

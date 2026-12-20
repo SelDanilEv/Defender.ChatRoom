@@ -55,7 +55,7 @@ export class HealthMonitorService {
       return;
     }
 
-    if (this.audioService.microphoneGranted$()) {
+    if (this.audioService.microphoneGranted$() && !this.audioService.microphoneSuspended$()) {
       const track = this.audioService.getLocalAudioTrack();
       if (!track || track.readyState !== 'live') {
         this.localIssueKey.set('room.micTrackEnded');

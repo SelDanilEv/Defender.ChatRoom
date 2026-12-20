@@ -13,7 +13,8 @@
 ## Code Rules
 - Keep room behavior fail-fast: unhealthy local connection/audio should drop the current user from the call.
 - Keep controls minimal: mute, speaker volume, mic level.
-- Avoid reconnect/recovery loops unless explicitly requested.
+- Avoid reconnect/recovery loops unless explicitly requested. Exception: when the mobile microphone track ends, `RoomComponent` recovers it immediately, also while the page is hidden, retrying on a bounded backoff (2s, 4s, 8s, 16s, 30s) and on return to the foreground. A failed attempt while visible drops the user.
+- A raw track `mute` only sets `AudioService.microphoneSuspended$`; it never releases the microphone or drops the user. While the microphone is interrupted, rejoin sends a muted join and the unmute is announced after recovery.
 - Keep `index.html` non-cached in deployment setup; hashed JS/CSS can be cached long-term.
 
 ## Safety Checks Before Commit

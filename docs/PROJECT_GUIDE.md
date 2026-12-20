@@ -295,6 +295,14 @@ Error responses: `{ type: "error", message: "..." }` for invalid JSON, missing t
 
 ### 5.8 AudioService
 
+- Raw capture track `mute`/`unmute` toggles `microphoneSuspended$` only; resources stay allocated and
+  `HealthMonitorService` skips the track check while suspended.
+- On a recoverable raw `ended` (Android and iOS direct capture), `RoomComponent` re-requests the
+  microphone immediately, including while hidden, retrying after 2s, 4s, 8s, 16s and 30s and on every
+  return to visible. A rejoin during the interruption sends a muted join; peers arriving meanwhile stay
+  pending until recovery. `RoomComponent` also sets Media Session metadata while in the room and logs
+  `[mic]` diagnostics.
+
 - `requestMicrophoneAccess()` creates raw capture, gain graph, and `MediaStreamDestination` before
   setting `microphoneGranted$`.
 - Readiness requires processed destination track, active local stream, gain node, and running

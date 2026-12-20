@@ -6,9 +6,10 @@ import { AudioService } from './audio.service';
 describe('HealthMonitorService', () => {
   let webSocketMock: jasmine.SpyObj<WebSocketService>;
   let peerConnectionMock: jasmine.SpyObj<PeerConnectionService> & { requestRecovery: jasmine.Spy };
-  let audioMock: AudioService & {
+  let audioMock: {
     getLocalAudioTrack: jasmine.Spy;
     microphoneGranted$: () => boolean;
+    microphoneSuspended$: () => boolean;
   };
   let service: HealthMonitorService;
 
@@ -26,13 +27,11 @@ describe('HealthMonitorService', () => {
     audioMock = {
       getLocalAudioTrack: jasmine.createSpy('getLocalAudioTrack'),
       microphoneGranted$: () => true,
-    } as unknown as AudioService & {
-      getLocalAudioTrack: jasmine.Spy;
-      microphoneGranted$: () => boolean;
+      microphoneSuspended$: () => false,
     };
     audioMock.getLocalAudioTrack.and.returnValue({ readyState: 'live' } as MediaStreamTrack);
 
-    service = new HealthMonitorService(webSocketMock, peerConnectionMock, audioMock);
+    service = new HealthMonitorService(webSocketMock, peerConnectionMock, audioMock as unknown as AudioService);
   });
 
   afterEach(() => {
@@ -69,6 +68,24 @@ describe('HealthMonitorService', () => {
     service.startMonitoring();
 
     expect(service.localIssue()).toBe('room.micTrackEnded');
+  });
+
+  it('keeps user while microphone is interrupted and not granted', () => {
+    audioMock.microphoneGranted$ = () => false;
+    audioMock.getLocalAudioTrack.and.returnValue(undefined);
+
+    service.startMonitoring();
+
+    expect(service.localIssue()).toBeNull();
+  });
+
+  it('keeps user while microphone is suspended by the system', () => {
+    audioMock.microphoneSuspended$ = () => true;
+    audioMock.getLocalAudioTrack.and.returnValue(undefined);
+
+    service.startMonitoring();
+
+    expect(service.localIssue()).toBeNull();
   });
 
   it('healthCheck_DoesNotRemoveDisconnectedPeer', () => {

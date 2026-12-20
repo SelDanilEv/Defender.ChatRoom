@@ -335,6 +335,43 @@ describe('AudioService', () => {
     expect(speakingDetectorMock.detach).toHaveBeenCalledOnceWith(SELF_PARTICIPANT_ID);
   });
 
+  it('rawTrackMuteAndUnmute_TogglesSuspendedSignalWithoutReleasingResources', async () => {
+    setNavigatorIdentity('Mozilla/5.0 (Linux; Android 15; Pixel 9)', 'Linux armv8l', 5);
+    const rawTrack = createTrack('raw');
+    getUserMedia.and.resolveTo(createStream([rawTrack]));
+    let endedEmitted = false;
+    service.microphoneTrackEnded$.subscribe(() => { endedEmitted = true; });
+
+    await service.requestMicrophoneAccess();
+    expect(service.microphoneSuspended$()).toBeFalse();
+
+    rawTrack.onmute?.call(rawTrack, new Event('mute'));
+
+    expect(service.microphoneSuspended$()).toBeTrue();
+    expect(service.microphoneGranted$()).toBeTrue();
+    expect(service.getLocalAudioTrack()).toBe(rawTrack);
+    expect(rawTrack.stop).not.toHaveBeenCalled();
+    expect(endedEmitted).toBeFalse();
+
+    rawTrack.onunmute?.call(rawTrack, new Event('unmute'));
+
+    expect(service.microphoneSuspended$()).toBeFalse();
+    expect(service.microphoneGranted$()).toBeTrue();
+  });
+
+  it('rawTrackEndedWhileSuspended_ClearsSuspendedSignal', async () => {
+    setNavigatorIdentity('Mozilla/5.0 (Linux; Android 15; Pixel 9)', 'Linux armv8l', 5);
+    const rawTrack = createTrack('raw');
+    getUserMedia.and.resolveTo(createStream([rawTrack]));
+    await service.requestMicrophoneAccess();
+    rawTrack.onmute?.call(rawTrack, new Event('mute'));
+
+    rawTrack.onended?.call(rawTrack, new Event('ended'));
+
+    expect(service.microphoneSuspended$()).toBeFalse();
+    expect(service.microphoneGranted$()).toBeFalse();
+  });
+
   it('mobileTrackEnded_ReacquiresAgainstPreviousSenderWithMutePreserved', async () => {
     setNavigatorIdentity('Mozilla/5.0 (Linux; Android 15; Pixel 9)', 'Linux armv8l', 5);
     const previousTrack = createTrack('previous-raw');

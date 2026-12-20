@@ -87,6 +87,22 @@ describe('PeerOrchestratorService', () => {
     expect(peerConnectionMock.createPeerConnection).toHaveBeenCalled();
   });
 
+  it('peerArrivingWhileMicrophoneInterrupted_IsCreatedAfterRecovery', async () => {
+    const deadTrack = { readyState: 'ended' } as MediaStreamTrack;
+    audioMock.getLocalStream.and.returnValue(undefined);
+    audioMock.getLocalAudioTrack.and.returnValue(deadTrack);
+
+    const created = await service.createPeer('remote-1', 'Alice', false, true);
+    expect(created).toBeFalse();
+    expect(peerConnectionMock.createPeerConnection).not.toHaveBeenCalled();
+
+    audioMock.getLocalStream.and.returnValue(jasmine.createSpyObj<MediaStream>('MediaStream', ['getAudioTracks']));
+    audioMock.getLocalAudioTrack.and.returnValue({ readyState: 'live' } as MediaStreamTrack);
+    service.processPendingPeers();
+
+    expect(peerConnectionMock.createPeerConnection).toHaveBeenCalledTimes(1);
+  });
+
   it('processes multiple pending peers for multi-user room', async () => {
     audioMock.getLocalStream.and.returnValue(undefined);
     audioMock.getLocalAudioTrack.and.returnValue(undefined);

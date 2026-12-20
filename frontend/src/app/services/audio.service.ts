@@ -4,6 +4,7 @@ import { Subject } from 'rxjs';
 import { SELF_PARTICIPANT_ID } from '../models/signaling';
 import { PeerConnectionService } from './peer-connection.service';
 import { SpeakingDetectorService } from './speaking-detector.service';
+import { logMicEvent } from './mic-diagnostics';
 
 interface ProcessedTrackSetup {
   context: AudioContext;
@@ -31,6 +32,8 @@ export class AudioService {
   private mediaStreamSource?: MediaStreamAudioSourceNode;
   private stateChangeHandler?: () => void;
   private rawTrackEndedHandler?: () => void;
+  private rawTrackMuteHandler?: () => void;
+  private rawTrackUnmuteHandler?: () => void;
   private previousOutboundTrackForCapture?: MediaStreamTrack;
   private recoveryOutboundStream?: MediaStream;
   private requestGeneration = 0;
@@ -42,6 +45,7 @@ export class AudioService {
   private readonly micLevel = signal(100);
   private readonly micGainAvailable = signal(false);
   private readonly isMuted = signal(false);
+  private readonly microphoneSuspended = signal(false);
   private readonly microphoneTrackEndedSubject = new Subject<MicrophoneTrackEndedEvent>();
 
   readonly microphoneGranted$ = this.microphoneGranted.asReadonly();
@@ -51,6 +55,7 @@ export class AudioService {
   readonly micLevel$ = this.micLevel.asReadonly();
   readonly micGainAvailable$ = this.micGainAvailable.asReadonly();
   readonly isMuted$ = this.isMuted.asReadonly();
+  readonly microphoneSuspended$ = this.microphoneSuspended.asReadonly();
   readonly microphoneTrackEnded$ = this.microphoneTrackEndedSubject.asObservable();
 
   constructor(
@@ -118,6 +123,7 @@ export class AudioService {
       const rawTrackEndedHandler = () => this.handleRawCaptureTrackEnded(capturedRawTrack);
       capturedRawTrack.onended = rawTrackEndedHandler;
       this.rawTrackEndedHandler = rawTrackEndedHandler;
+      this.attachRawTrackSuspensionHandlers(capturedRawTrack);
 
       await this.peerConnections.replaceLocalTrack(previousOutboundTrack ?? rawTrack, processedTrack);
       if (!this.isCurrentRequest(generation)) {
@@ -303,7 +309,23 @@ export class AudioService {
     }
   }
 
+  private attachRawTrackSuspensionHandlers(rawTrack: MediaStreamTrack): void {
+    const muteHandler = () => {
+      logMicEvent('raw track mute');
+      if (this.rawCaptureTrack === rawTrack) this.microphoneSuspended.set(true);
+    };
+    const unmuteHandler = () => {
+      logMicEvent('raw track unmute');
+      if (this.rawCaptureTrack === rawTrack) this.microphoneSuspended.set(false);
+    };
+    rawTrack.onmute = muteHandler;
+    rawTrack.onunmute = unmuteHandler;
+    this.rawTrackMuteHandler = muteHandler;
+    this.rawTrackUnmuteHandler = unmuteHandler;
+  }
+
   private handleRawCaptureTrackEnded(rawTrack: MediaStreamTrack): void {
+    logMicEvent('raw track ended');
     if (this.rawCaptureTrack !== rawTrack) return;
 
     const recoverable = this.localAudioTrack === rawTrack && this.shouldCaptureMicrophoneDirectly();
@@ -334,6 +356,8 @@ export class AudioService {
     }
 
     if (rawTrack && rawTrack.onended === this.rawTrackEndedHandler) rawTrack.onended = null;
+    if (rawTrack && rawTrack.onmute === this.rawTrackMuteHandler) rawTrack.onmute = null;
+    if (rawTrack && rawTrack.onunmute === this.rawTrackUnmuteHandler) rawTrack.onunmute = null;
     if (processedTrack) processedTrack.onended = null;
 
     this.localStream = undefined;
@@ -344,6 +368,9 @@ export class AudioService {
     this.gainNode = undefined;
     this.stateChangeHandler = undefined;
     this.rawTrackEndedHandler = undefined;
+    this.rawTrackMuteHandler = undefined;
+    this.rawTrackUnmuteHandler = undefined;
+    this.microphoneSuspended.set(false);
     this.microphoneGranted.set(false);
     this.micGainAvailable.set(false);
     this.requestingAccess.set(false);
