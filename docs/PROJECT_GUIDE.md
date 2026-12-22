@@ -179,8 +179,12 @@ Scoped (per request/connection):
 - Ping task sends raw `ping` through the serialized `WebSocketMessageService` path every
   `HeartbeatSeconds` (capped at 60); client must reply `pong`.
 - Inactivity check: if `LastSeen` is older than `InactivityMinutes`, sends `kicked` and closes connection.
-- `CleanupConnection(clientId, socket)` removes only the currently registered socket, then removes the
-  participant, broadcasts `participant-left` with reason `disconnect`, and releases connection state.
+- `CleanupConnection(clientId, socket)` removes only the currently registered socket and releases
+  connection state. After an abrupt loss, or any client close status other than 1000/1001 (including a
+  `4001` replacement), the participant stays in the room for `Room:DisconnectGraceSeconds` (default 45)
+  with no broadcast. Close 1000/1001, `leave`, inactivity kick and room reset remove it at once. If the
+  grace expires without a completed join, the server broadcasts `participant-left` with reason
+  `disconnect`. A second loss before a completed join does not extend the deadline.
 
 ### 4.6 SignalingService — Message Handlers
 
@@ -256,7 +260,10 @@ Error responses: `{ type: "error", message: "..." }` for invalid JSON, missing t
 
 - **Local dev**: `ws://localhost:8080/ws` when `port === '4200'`.
 - **Docker/prod**: Same host, `/ws` path.
-- **Reconnect**: one timer at a time, delays `[1000, 2000, 4000, 8000, 10000]` ms, maximum five attempts.
+- **Reconnect**: one timer at a time, delays 1, 2, 4, 8 s and then 10 s repeated: 14 attempts, about
+  115 s of waiting, then `room.failedToReconnect`. A socket still `CONNECTING` after 10 s is abandoned as
+  a failed attempt. The `online` event and the page becoming visible run a pending retry at once without
+  using up an attempt. Sockets the client abandons close with `4000`, so the server applies its grace.
   `WebSocketService` retains session intent and stable client ID. `RoomComponent` and
   `RoomStateService` retain room credentials, while `AudioService` retains the active local audio
   stream during unexpected loss.
@@ -264,6 +271,19 @@ Error responses: `{ type: "error", message: "..." }` for invalid JSON, missing t
   the room join flow receives `joined` and calls `acknowledgeRejoin()`. `terminalIssue$` emits once after
   exhaustion. Explicit disconnect cancels timers and suppresses stale socket events through a generation
   guard.
+- **Session resume**: a page that already completed a join keeps its `selfId` and live peers
+  (`connectionState` connected, ICE connected or completed, `signalingState` stable) and removes the rest.
+  Its `join` / `join-response` add `resume: true`, `livePeers` and `dropInfo`. On `joined` with
+  `resumed: true` it keeps peers, refreshes mute, removes absent ones and creates missing ones; with
+  `resumed: false` it removes all peers first. On `participant-resumed` it keeps the peer only if
+  `livePeers` contains its own id and the peer is live, otherwise recreates it and offers if listed, or
+  if its id is lower. An offer with a different DTLS fingerprint replaces the peer. When
+  two offers cross, the one from the lower id wins and the lower id ignores the other. The
+  description JSON of an offer carries `offerId`, its answer echoes it, and an answer to an earlier offer is
+  dropped.
+- **Drop measurement**: `DropMonitorService` collects `dropInfo` from the loss until the rejoin is
+  acknowledged: first close code, seconds down, offline seen, page hidden, largest 1 s timer gap, network
+  type before and after (`unknown` without `navigator.connection`).
 - **Replaced session**: close code `4001` (`SESSION_REPLACED_CLOSE_CODE`) means another tab with the
   same client ID connected. The session stops for good without reconnecting, `terminalIssue$` emits
   `room.openedInAnotherTab`, and `RoomComponent` returns to the welcome page.
@@ -332,8 +352,8 @@ All messages are JSON with `type` field.
 
 | type | Fields | Purpose |
 |-----|--------|---------|
-| join | name?, muted?, protocol | Join (no passphrase) |
-| join-response | name?, muted?, protocol, response | Join with passphrase proof |
+| join | name?, muted?, protocol, resume?, livePeers?, dropInfo? | Join (no passphrase) |
+| join-response | name?, muted?, protocol, response, resume?, livePeers?, dropInfo? | Join with passphrase proof |
 | leave | — | Leave room |
 | heartbeat | — | Keep-alive |
 | mute | muted | Update mute state |
@@ -346,9 +366,10 @@ All messages are JSON with `type` field.
 | type | Fields | Purpose |
 |-----|--------|---------|
 | challenge | challenge | One-time challenge (passphrase mode) |
-| joined | selfId, participants[] | Join confirmed |
+| joined | selfId, participants[], resumed | Join confirmed; `resumed` is true when the grace-held session continued |
 | join-error | message, code? | Invalid join; `code: "client-outdated"` makes the client reload once to fetch the new bundle |
 | participant-joined | id, name, muted | New participant |
+| participant-resumed | id, name, muted, livePeers[] | A participant returned within the grace period; sent to others before its `joined` |
 | participant-left | id, reason | Someone left (reason: left, disconnect, reconnected) |
 | participant-mute | id, muted | Mute change |
 | offer | fromId, name?, muted?, sdp | Incoming offer |
@@ -404,7 +425,8 @@ constants together when a client-side signaling fix must not coexist with older 
   "Room": {
     "Passphrase": "",
     "InactivityMinutes": 15,
-    "HeartbeatSeconds": 30
+    "HeartbeatSeconds": 30,
+    "DisconnectGraceSeconds": 45
   }
 }
 ```
@@ -416,6 +438,7 @@ constants together when a client-side signaling fix must not coexist with older 
 | Room__Passphrase | Room.Passphrase | (empty) |
 | Room__InactivityMinutes | Room.InactivityMinutes | 15 |
 | Room__HeartbeatSeconds | Room.HeartbeatSeconds | 30 |
+| Room__DisconnectGraceSeconds | Room.DisconnectGraceSeconds | 45 |
 | ROOM_PASSPHRASE | (legacy) | — |
 | INACTIVITY_MINUTES | (legacy) | 15 |
 | HEARTBEAT_SECONDS | (legacy) | 30 |
@@ -512,7 +535,7 @@ constants together when a client-side signaling fix must not coexist with older 
 | File | Purpose |
 |------|---------|
 | Program.cs | WebSocket accept, /reset, DI wiring, config loading |
-| RoomOptions.cs | Room.Passphrase, InactivityMinutes, HeartbeatSeconds |
+| RoomOptions.cs | Room.Passphrase, InactivityMinutes, HeartbeatSeconds, DisconnectGraceSeconds |
 | Models/Participant.cs | Id, Name, LastSeen, Muted |
 | Services/SignalingService.cs | ProcessMessageAsync, join/leave/mute/offer/answer/ice, challenge |
 | Services/BroadcastService.cs | Broadcast to room participants |
@@ -536,6 +559,7 @@ constants together when a client-side signaling fix must not coexist with older 
 | room/room.component.ts | Room UI, orchestrates services |
 | room/room.component.html | Room template |
 | services/websocket.service.ts | Connect, send, messages$, reconnect, heartbeat |
+| services/drop-monitor.service.ts | Measures a connection loss for `dropInfo` |
 | services/peer-connection.service.ts | RTCPeerConnection, offer/answer/ICE, participants |
 | services/peer-orchestrator.service.ts | Peer creation with pending/processing queue |
 | services/signaling-handler.service.ts | Handles all signaling message types |

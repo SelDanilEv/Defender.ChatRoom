@@ -1,7 +1,8 @@
-import { Injectable, computed, signal } from '@angular/core';
+import { Injectable, computed, inject, signal } from '@angular/core';
 import { Observable, Subject } from 'rxjs';
 
-import { SESSION_REPLACED_CLOSE_CODE } from '../models/signaling';
+import { ABANDONED_SOCKET_CLOSE_CODE, SESSION_REPLACED_CLOSE_CODE } from '../models/signaling';
+import { DropMonitorService } from './drop-monitor.service';
 
 export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'reconnecting';
 export type ConnectionQuality = 'good' | 'poor' | 'unstable';
@@ -15,13 +16,17 @@ export interface WebSocketMessage {
   providedIn: 'root'
 })
 export class WebSocketService {
-  private static readonly RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 10000] as const;
+  private static readonly RECONNECT_DELAYS_MS: readonly number[] = [
+    1000, 2000, 4000, 8000, ...Array<number>(10).fill(10000),
+  ];
+  private static readonly CONNECT_TIMEOUT_MS = 10000;
   private static readonly REJOIN_DEADLINE_MS = 5000;
 
   private ws?: WebSocket;
   private heartbeatInterval?: number;
   private reconnectTimer?: number;
   private rejoinDeadlineTimer?: number;
+  private connectTimer?: number;
   private clientId?: string;
   private socketGeneration = 0;
   private sessionIntent = false;
@@ -33,6 +38,11 @@ export class WebSocketService {
   private isConnecting = false;
   private readonly activityEvents = ['mousemove', 'keydown', 'click', 'touchstart'];
   private readonly activityHandler = () => this.sendHeartbeat();
+  private readonly onlineHandler = () => this.retryPendingReconnect();
+  private readonly visibilityHandler = () => {
+    if (document.visibilityState === 'visible') this.retryPendingReconnect();
+  };
+  private readonly dropMonitor = inject(DropMonitorService);
 
   private readonly connectionStatus = signal<ConnectionStatus>('disconnected');
   private readonly connectionQuality = signal<ConnectionQuality>('good');
@@ -65,6 +75,8 @@ export class WebSocketService {
     this.terminalIssueEmitted = false;
     this.reconnectAttempts.set(0);
     this.connectionStatus.set('connecting');
+    window.addEventListener('online', this.onlineHandler);
+    document.addEventListener('visibilitychange', this.visibilityHandler);
     this.createSocket(false);
   }
 
@@ -110,6 +122,8 @@ export class WebSocketService {
     this.awaitingRejoin = false;
     this.reconnectAttempts.set(0);
     this.connectionStatus.set('connected');
+    this.dropMonitor.noteConnected();
+    this.dropMonitor.end();
   }
 
   startHeartbeat(): void {
@@ -129,6 +143,8 @@ export class WebSocketService {
     this.isConnecting = false;
     this.clearReconnectTimer();
     this.clearRejoinDeadline();
+    this.clearConnectTimer();
+    this.stopWatchingForRecovery();
     this.socketGeneration++;
     if (this.heartbeatInterval !== undefined) {
       clearInterval(this.heartbeatInterval);
@@ -171,8 +187,10 @@ export class WebSocketService {
     }
 
     this.ws = socket;
+    this.scheduleConnectTimeout(socket, generation);
     socket.onopen = () => {
       if (!this.isCurrentSocket(socket, generation)) return;
+      this.clearConnectTimer();
       this.isConnecting = false;
       this.connectionQuality.set('good');
       if (!isReplacement) {
@@ -198,6 +216,7 @@ export class WebSocketService {
     socket.onmessage = event => {
       if (!this.isCurrentSocket(socket, generation)) return;
       if (event.data === 'ping') {
+        this.dropMonitor.noteConnected();
         if (socket.readyState === WebSocket.OPEN) socket.send('pong');
         return;
       }
@@ -209,7 +228,9 @@ export class WebSocketService {
     socket.onerror = () => {
       if (!this.isCurrentSocket(socket, generation)) return;
       this.connectionQuality.set('poor');
-      this.handleSocketFailure(socket, generation);
+      if (this.handleSocketFailure(socket, generation)) {
+        socket.onclose = event => this.dropMonitor.recordCloseCode(event.code);
+      }
     };
     socket.onclose = event => {
       if (!this.isCurrentSocket(socket, generation)) return;
@@ -217,17 +238,45 @@ export class WebSocketService {
         this.stopReplacedSession();
         return;
       }
-      this.isConnecting = false;
-      this.handleSocketFailure(socket, generation);
+      this.handleSocketFailure(socket, generation, event.code);
     };
   }
 
-  private handleSocketFailure(socket: WebSocket, generation: number): void {
-    if (!this.sessionIntent) return;
+  private handleSocketFailure(socket: WebSocket, generation: number, closeCode?: number): boolean {
+    if (!this.sessionIntent) return false;
+    const startedDrop = this.hasCompletedJoin && this.dropMonitor.begin(closeCode);
+    this.isConnecting = false;
     this.clearRejoinDeadline();
     this.awaitingRejoin = false;
     this.detachCurrentSocket(socket, generation);
     this.scheduleReconnect();
+    return startedDrop;
+  }
+
+  private retryPendingReconnect(): void {
+    if (!this.sessionIntent || this.reconnectTimer === undefined) return;
+    this.clearReconnectTimer();
+    this.createSocket(true);
+  }
+
+  private scheduleConnectTimeout(socket: WebSocket, generation: number): void {
+    this.clearConnectTimer();
+    this.connectTimer = window.setTimeout(() => {
+      this.connectTimer = undefined;
+      if (socket.readyState === WebSocket.CONNECTING) this.handleSocketFailure(socket, generation);
+    }, WebSocketService.CONNECT_TIMEOUT_MS);
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer === undefined) return;
+    clearTimeout(this.connectTimer);
+    this.connectTimer = undefined;
+  }
+
+  private stopWatchingForRecovery(): void {
+    window.removeEventListener('online', this.onlineHandler);
+    document.removeEventListener('visibilitychange', this.visibilityHandler);
+    this.dropMonitor.end();
   }
 
   private scheduleReconnect(): void {
@@ -262,6 +311,8 @@ export class WebSocketService {
     this.awaitingRejoin = false;
     this.isConnecting = false;
     this.clearRejoinDeadline();
+    this.clearConnectTimer();
+    this.stopWatchingForRecovery();
     this.connectionStatus.set('disconnected');
     this.terminalIssueSubject.next(issueKey);
   }
@@ -307,6 +358,7 @@ export class WebSocketService {
   private detachCurrentSocket(socket: WebSocket, generation: number): void {
     if (!this.isCurrentSocket(socket, generation)) return;
 
+    this.clearConnectTimer();
     this.ws = undefined;
     this.socketGeneration++;
     socket.onopen = null;
@@ -315,7 +367,7 @@ export class WebSocketService {
     socket.onclose = null;
     if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
       try {
-        socket.close(1000, 'Rejoin acknowledgement timed out');
+        socket.close(ABANDONED_SOCKET_CLOSE_CODE, 'Rejoin acknowledgement timed out');
       } catch {
       }
     }

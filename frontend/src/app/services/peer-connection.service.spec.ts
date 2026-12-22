@@ -728,4 +728,147 @@ describe('PeerConnectionService', () => {
     expect(service.getParticipants()).toHaveSize(1);
     expect(service.getParticipants()[0].peerConnection).toBe(replacement as unknown as RTCPeerConnection);
   });
+
+  describe('session resume', () => {
+    const fakePeer = (
+      connectionState: RTCPeerConnectionState,
+      iceConnectionState: RTCIceConnectionState,
+      signalingState: RTCSignalingState,
+      remoteSdp?: string
+    ): FakePeerConnection => {
+      const peer = new FakePeerConnection();
+      peer.connectionState = connectionState;
+      peer.iceConnectionState = iceConnectionState;
+      peer.signalingState = signalingState;
+      peer.remoteDescription = remoteSdp === undefined
+        ? null
+        : ({ type: 'answer', sdp: remoteSdp } as RTCSessionDescription);
+      return peer;
+    };
+    const addPeer = (id: string, peer?: FakePeerConnection): void => {
+      (service as any).participants.update((list: Participant[]) => [
+        ...list,
+        { id, name: id, muted: false, peerConnection: peer as unknown as RTCPeerConnection },
+      ]);
+    };
+    const offerWith = (sdp: string): string => JSON.stringify({ type: 'offer', sdp });
+
+    it('livePeer_RequiresConnectedIceAndStableSignaling', () => {
+      addPeer('connected', fakePeer('connected', 'connected', 'stable'));
+      addPeer('completed', fakePeer('connected', 'completed', 'stable'));
+      addPeer('connecting', fakePeer('connecting', 'connected', 'stable'));
+      addPeer('checking', fakePeer('connected', 'checking', 'stable'));
+      addPeer('offering', fakePeer('connected', 'connected', 'have-local-offer'));
+      addPeer('bare');
+
+      expect(service.livePeerIds()).toEqual(['connected', 'completed']);
+      expect(service.isLivePeer('connected')).toBeTrue();
+      expect(service.isLivePeer('missing')).toBeFalse();
+    });
+
+    it('removeNonLivePeers_ClosesOnlyPeersThatAreNotLive', () => {
+      const live = fakePeer('connected', 'connected', 'stable');
+      const dead = fakePeer('disconnected', 'disconnected', 'stable');
+      addPeer('live', live);
+      addPeer('dead', dead);
+
+      service.removeNonLivePeers();
+
+      expect(live.close).not.toHaveBeenCalled();
+      expect(dead.close).toHaveBeenCalled();
+      expect(service.getParticipants().map(p => p.id)).toEqual(['live']);
+    });
+
+    it('offerFromNewPeer_IsDetectedByAChangedDtlsFingerprint', () => {
+      addPeer('remote-1', fakePeer('connected', 'connected', 'stable', 'v=0\r\na=fingerprint:sha-256 AA:BB\r\n'));
+
+      expect(service.isOfferFromNewPeer('remote-1', offerWith('v=0\r\na=fingerprint:sha-256 CC:DD\r\n'))).toBeTrue();
+      expect(service.isOfferFromNewPeer('remote-1', offerWith('v=0\r\na=fingerprint:sha-256 aa:bb\r\n'))).toBeFalse();
+      expect(service.isOfferFromNewPeer('remote-1', offerWith('v=0\r\n'))).toBeFalse();
+      expect(service.isOfferFromNewPeer('remote-1', 'not-json')).toBeFalse();
+      expect(service.isOfferFromNewPeer('missing', offerWith('a=fingerprint:sha-256 CC:DD\r\n'))).toBeFalse();
+    });
+
+    describe('answer matching', () => {
+      const sent: { type: string; sdp: string }[] = [];
+      const createOfferingPeer = (): Promise<void> =>
+        service.createPeerConnection('remote-1', 'Bob', false, true, createLocalStream(), 100, message => sent.push(message));
+      const lastOfferId = (): string => JSON.parse(sent[sent.length - 1].sdp).offerId;
+      const answerTo = (offerId: string): string => JSON.stringify({ type: 'answer', sdp: 'answer-sdp', offerId });
+
+      beforeEach(() => {
+        sent.length = 0;
+      });
+
+      it('answerToEarlierOffer_IsDroppedAndTheCurrentOneApplied', async () => {
+        await createOfferingPeer();
+        const earlierOfferId = lastOfferId();
+        service.removeParticipant('remote-1');
+        await createOfferingPeer();
+        const current = FakePeerConnection.instances[FakePeerConnection.instances.length - 1];
+
+        await service.handleAnswer('remote-1', answerTo(earlierOfferId));
+        expect(current.setRemoteDescription).not.toHaveBeenCalled();
+
+        await service.handleAnswer('remote-1', answerTo(lastOfferId()));
+        expect(current.setRemoteDescription).toHaveBeenCalledTimes(1);
+      });
+
+      it('answer_EchoesTheIdOfItsOffer', async () => {
+        await service.createPeerConnection('remote-1', 'Bob', false, false, createLocalStream(), 100, () => {});
+
+        await service.handleOffer(
+          'remote-1',
+          JSON.stringify({ type: 'offer', sdp: 'v=0', offerId: 'offer-7' }),
+          message => sent.push(message)
+        );
+
+        expect(JSON.parse(sent[0].sdp)).toEqual({ type: 'answer', sdp: 'answer-sdp', offerId: 'offer-7' });
+      });
+    });
+
+    it('hasPendingLocalOffer_IsTrueWhileMyOfferIsUnanswered', () => {
+      addPeer('waiting', fakePeer('new', 'new', 'have-local-offer'));
+      addPeer('settled', fakePeer('connected', 'connected', 'stable'));
+
+      expect(service.hasPendingLocalOffer('waiting')).toBeTrue();
+      expect(service.hasPendingLocalOffer('settled')).toBeFalse();
+      expect(service.hasPendingLocalOffer('missing')).toBeFalse();
+    });
+
+    it('hasPendingLocalOffer_IsTrueWhileMyOfferIsBeingCreated', () => {
+      FakePeerConnection.createOfferFactory = () => new Promise<RTCSessionDescriptionInit>(() => {});
+      void service.createPeerConnection('remote-1', 'Bob', false, true, createLocalStream(), 100, () => {});
+
+      expect(service.hasPendingLocalOffer('remote-1')).toBeTrue();
+    });
+
+    it('offerForPeerWithoutRemoteDescription_IsTreatedAsSamePeer', () => {
+      addPeer('remote-1', fakePeer('new', 'new', 'stable'));
+
+      expect(service.isOfferFromNewPeer('remote-1', offerWith('a=fingerprint:sha-256 CC:DD\r\n'))).toBeFalse();
+    });
+
+    it('updateParticipantInfo_UpdatesNameAndMuteWithoutTouchingTheConnection', () => {
+      const live = fakePeer('connected', 'connected', 'stable');
+      addPeer('remote-1', live);
+
+      service.updateParticipantInfo('remote-1', 'Robert', true);
+
+      expect(service.getParticipants()[0].name).toBe('Robert');
+      expect(service.getParticipants()[0].muted).toBeTrue();
+      expect(speakingDetectorMock.setMuted).toHaveBeenCalledWith('remote-1', true);
+      expect(live.close).not.toHaveBeenCalled();
+    });
+
+    it('removeParticipantDuringCreation_AllowsImmediateRecreation', async () => {
+      FakePeerConnection.createOfferFactory = () => new Promise<RTCSessionDescriptionInit>(() => {});
+      void service.createPeerConnection('remote-1', 'Bob', false, true, createLocalStream(), 100, () => {});
+
+      service.removeParticipant('remote-1');
+      void service.createPeerConnection('remote-1', 'Bob', false, false, createLocalStream(), 100, () => {});
+
+      expect(service.getParticipants().map(p => p.id)).toEqual(['remote-1']);
+    });
+  });
 });

@@ -7,7 +7,18 @@ import { PeerConnectionService } from './peer-connection.service';
 import { RoomStateService } from './room-state.service';
 import { AudioService } from './audio.service';
 import { CryptoService } from './crypto.service';
+import { DropMonitorService, type DropInfo } from './drop-monitor.service';
 import { SIGNALING_PROTOCOL_VERSION } from '../models/signaling';
+
+const dropInfo: DropInfo = {
+  closeCode: 1006,
+  downSeconds: 12,
+  wentOffline: true,
+  wasHidden: false,
+  timerGapSeconds: 1,
+  networkBefore: 'wifi',
+  networkAfter: 'cellular',
+};
 
 describe('SignalingHandlerService', () => {
   let service: SignalingHandlerService;
@@ -31,7 +42,15 @@ describe('SignalingHandlerService', () => {
       'handleOffer',
       'handleAnswer',
       'handleIce',
+      'cleanup',
+      'removeNonLivePeers',
+      'livePeerIds',
+      'isLivePeer',
+      'isOfferFromNewPeer',
+      'hasPendingLocalOffer',
+      'updateParticipantInfo',
     ]);
+    peerConnectionMock.livePeerIds.and.returnValue([]);
     peerConnectionMock.getParticipants.and.returnValue([]);
     peerConnectionMock.handleOffer.and.resolveTo();
     peerConnectionMock.handleAnswer.and.resolveTo();
@@ -61,6 +80,7 @@ describe('SignalingHandlerService', () => {
         { provide: RoomStateService, useValue: roomStateMock },
         { provide: AudioService, useValue: audioMock },
         { provide: CryptoService, useValue: cryptoMock },
+        { provide: DropMonitorService, useValue: { snapshot: () => dropInfo } },
       ],
     });
 
@@ -234,5 +254,206 @@ describe('SignalingHandlerService', () => {
 
     expect(await response).toBeFalse();
     expect(wsMock.sendMessage).not.toHaveBeenCalled();
+  });
+
+  describe('session resume', () => {
+    let onCreatePeer: jasmine.Spy;
+    let deps: { onCreatePeer: jasmine.Spy; onCleanup: () => void };
+    const peer = (id: string, name = id, muted = false) => ({ id, name, muted });
+    const lastSent = (): Record<string, unknown> =>
+      wsMock.sendMessage.calls.mostRecent().args[0] as Record<string, unknown>;
+
+    beforeEach(() => {
+      onCreatePeer = jasmine.createSpy('onCreatePeer').and.resolveTo(true);
+      deps = { onCreatePeer, onCleanup: () => {} };
+    });
+
+    it('protocolVersion_IsFour', () => {
+      expect(SIGNALING_PROTOCOL_VERSION).toBe(4);
+    });
+
+    it('firstJoin_CarriesNoResumeFields', async () => {
+      service.sendJoin('Alice', false);
+      expect(Object.keys(lastSent())).toEqual(['type', 'name', 'muted', 'protocol']);
+
+      await service.sendJoinResponse('Alice', false, 'secret', 'challenge');
+      expect(Object.keys(lastSent())).toEqual(['type', 'name', 'muted', 'protocol', 'response']);
+      expect(peerConnectionMock.removeNonLivePeers).not.toHaveBeenCalled();
+    });
+
+    it('resumeJoin_RemovesNonLivePeersBeforeSendingLivePeersAndDropInfo', async () => {
+      const order: string[] = [];
+      peerConnectionMock.removeNonLivePeers.and.callFake(() => { order.push('remove'); });
+      wsMock.sendMessage.and.callFake(() => { order.push('send'); });
+      peerConnectionMock.livePeerIds.and.returnValue(['remote-1']);
+
+      service.beginResume();
+      expect(order).toEqual(['remove']);
+
+      service.sendJoin('Alice', false);
+      expect(order).toEqual(['remove', 'remove', 'send']);
+      expect(lastSent()).toEqual(jasmine.objectContaining({
+        type: 'join', resume: true, livePeers: ['remote-1'], dropInfo,
+      }));
+
+      await service.sendJoinResponse('Alice', false, 'secret', 'challenge');
+      expect(lastSent()).toEqual(jasmine.objectContaining({
+        type: 'join-response', resume: true, livePeers: ['remote-1'], dropInfo,
+      }));
+    });
+
+    it('endResume_MakesTheNextJoinOrdinary', () => {
+      service.beginResume();
+      service.endResume();
+
+      service.sendJoin('Alice', false);
+
+      expect(lastSent()['resume']).toBeUndefined();
+    });
+
+    it('joinedResumed_KeepsPeersRefreshesMuteRemovesAbsentAndCreatesMissing', async () => {
+      peerConnectionMock.getParticipants.and.returnValue([peer('kept'), peer('gone')]);
+      service.beginResume();
+
+      await service.handleMessage({
+        type: 'joined',
+        selfId: 'self',
+        resumed: true,
+        participants: [peer('self'), peer('kept', 'Kept', true), peer('new', 'New')],
+      }, deps);
+
+      expect(peerConnectionMock.cleanup).not.toHaveBeenCalled();
+      expect(peerConnectionMock.removeParticipant).toHaveBeenCalledOnceWith('gone');
+      expect(peerConnectionMock.updateParticipantMute).toHaveBeenCalledOnceWith('kept', true);
+      expect(onCreatePeer).toHaveBeenCalledOnceWith('new', 'New', false, false);
+    });
+
+    it('joinedNotResumedAfterResumeAttempt_RemovesAllPeersThenCreatesThem', async () => {
+      let peers = [peer('remote-1')];
+      peerConnectionMock.getParticipants.and.callFake(() => peers);
+      peerConnectionMock.cleanup.and.callFake(() => { peers = []; });
+      service.beginResume();
+
+      await service.handleMessage({
+        type: 'joined', selfId: 'self', resumed: false, participants: [peer('remote-1')],
+      }, deps);
+
+      expect(peerConnectionMock.cleanup).toHaveBeenCalledTimes(1);
+      expect(onCreatePeer).toHaveBeenCalledOnceWith('remote-1', 'remote-1', false, false);
+      service.sendJoin('Alice', false);
+      expect(lastSent()['resume']).toBeUndefined();
+    });
+
+    it('joinedOfOrdinaryJoin_DoesNotRemovePeers', async () => {
+      peerConnectionMock.getParticipants.and.returnValue([peer('remote-1')]);
+
+      await service.handleMessage({
+        type: 'joined', selfId: 'self', resumed: false, participants: [],
+      }, deps);
+
+      expect(peerConnectionMock.cleanup).not.toHaveBeenCalled();
+      expect(peerConnectionMock.removeParticipant).not.toHaveBeenCalled();
+    });
+
+    const resumedMessage = (id: string, livePeers: string[]) =>
+      ({ type: 'participant-resumed', id, name: 'Bob', muted: true, livePeers });
+
+    it('participantResumed_ListedAndLive_IsKeptWithoutToast', async () => {
+      peerConnectionMock.getParticipants.and.returnValue([peer('zed')]);
+      peerConnectionMock.isLivePeer.and.returnValue(true);
+
+      const outcome = await service.handleMessage(resumedMessage('zed', ['self']), deps);
+
+      expect(outcome).toEqual({ action: 'none' });
+      expect(peerConnectionMock.updateParticipantInfo).toHaveBeenCalledOnceWith('zed', 'Bob', true);
+      expect(peerConnectionMock.removeParticipant).not.toHaveBeenCalled();
+      expect(onCreatePeer).not.toHaveBeenCalled();
+    });
+
+    it('participantResumed_ListedButNotLive_IsRecreatedAndIOffer', async () => {
+      roomStateMock.getSelfId.and.returnValue('m');
+      peerConnectionMock.getParticipants.and.returnValue([peer('a')]);
+      peerConnectionMock.isLivePeer.and.returnValue(false);
+
+      const outcome = await service.handleMessage(resumedMessage('a', ['m']), deps);
+
+      expect(outcome).toEqual({ action: 'none' });
+      expect(peerConnectionMock.removeParticipant).toHaveBeenCalledOnceWith('a');
+      expect(onCreatePeer).toHaveBeenCalledOnceWith('a', 'Bob', true, true);
+    });
+
+    it('participantResumed_NotListed_IsRecreatedAndTheLowerIdOffers', async () => {
+      roomStateMock.getSelfId.and.returnValue('m');
+      peerConnectionMock.getParticipants.and.returnValue([peer('a'), peer('z')]);
+      peerConnectionMock.isLivePeer.and.returnValue(true);
+
+      await service.handleMessage(resumedMessage('a', []), deps);
+      expect(onCreatePeer).toHaveBeenCalledWith('a', 'Bob', true, false);
+      await service.handleMessage(resumedMessage('z', ['other']), deps);
+      expect(onCreatePeer).toHaveBeenCalledWith('z', 'Bob', true, true);
+      expect(peerConnectionMock.removeParticipant.calls.allArgs()).toEqual([['a'], ['z']]);
+    });
+
+    it('participantResumed_UnknownPeer_IsCreated', async () => {
+      const outcome = await service.handleMessage(resumedMessage('zed', []), deps);
+
+      expect(outcome).toEqual({ action: 'none' });
+      expect(onCreatePeer).toHaveBeenCalledOnceWith('zed', 'Bob', true, true);
+    });
+
+    it('offerFromNewPeer_RecreatesThePeerAndAnswersIt', async () => {
+      let peers: any[] = [{ ...peer('remote-1', 'Bob', true), peerConnection: { signalingState: 'stable' } }];
+      peerConnectionMock.getParticipants.and.callFake(() => peers);
+      peerConnectionMock.removeParticipant.and.callFake(() => { peers = []; });
+      peerConnectionMock.isOfferFromNewPeer.and.returnValue(true);
+      onCreatePeer.and.callFake(async () => {
+        peers = [{ ...peer('remote-1'), peerConnection: { signalingState: 'stable' } }];
+        return true;
+      });
+
+      await service.handleMessage({ type: 'offer', fromId: 'remote-1', sdp: 'new-sdp' }, deps);
+
+      expect(peerConnectionMock.removeParticipant).toHaveBeenCalledOnceWith('remote-1');
+      expect(onCreatePeer).toHaveBeenCalledOnceWith('remote-1', 'Bob', true, false);
+      expect(peerConnectionMock.handleOffer).toHaveBeenCalledOnceWith('remote-1', 'new-sdp', jasmine.any(Function));
+    });
+
+    describe('crossing offers', () => {
+      const receiveOfferFrom = (fromId: string): Promise<unknown> => {
+        peerConnectionMock.hasPendingLocalOffer.and.returnValue(true);
+        peerConnectionMock.getParticipants.and.returnValue([
+          { id: fromId, name: 'Alice', muted: false, peerConnection: { signalingState: 'have-local-offer' } } as any,
+        ]);
+        return service.handleMessage(
+          { type: 'offer', fromId, sdp: 'sdp' },
+          { onCreatePeer: async () => true, onCleanup: () => {} }
+        );
+      };
+
+      it('higherRemoteId_IsIgnoredSoMyOfferWins', async () => {
+        await receiveOfferFrom('zeta');
+
+        expect(peerConnectionMock.handleOffer).not.toHaveBeenCalled();
+      });
+
+      it('lowerRemoteId_IsAnswered', async () => {
+        await receiveOfferFrom('alpha');
+
+        expect(peerConnectionMock.handleOffer).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it('offerFromSamePeer_IsAnsweredByTheExistingPeer', async () => {
+      peerConnectionMock.getParticipants.and.returnValue(
+        [{ ...peer('remote-1'), peerConnection: { signalingState: 'stable' } as RTCPeerConnection }]
+      );
+      peerConnectionMock.isOfferFromNewPeer.and.returnValue(false);
+
+      await service.handleMessage({ type: 'offer', fromId: 'remote-1', sdp: 'sdp' }, deps);
+
+      expect(peerConnectionMock.removeParticipant).not.toHaveBeenCalled();
+      expect(onCreatePeer).not.toHaveBeenCalled();
+      expect(peerConnectionMock.handleOffer).toHaveBeenCalledTimes(1);
+    });
   });
 });

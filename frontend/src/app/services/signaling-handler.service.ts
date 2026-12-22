@@ -5,6 +5,7 @@ import { PeerConnectionService } from "./peer-connection.service";
 import { RoomStateService } from "./room-state.service";
 import { AudioService } from "./audio.service";
 import { CryptoService } from "./crypto.service";
+import { DropMonitorService, type DropInfo } from "./drop-monitor.service";
 import {
   CLIENT_OUTDATED_ERROR_CODE,
   SIGNALING_PROTOCOL_VERSION,
@@ -18,6 +19,12 @@ export type SignalingOutcome =
   | { action: "toast"; message: string; duration: number }
   | { action: "reload" }
   | { action: "cleanup" };
+
+interface ResumeFields {
+  resume: true;
+  livePeers: string[];
+  dropInfo: DropInfo;
+}
 
 export interface SignalingHandlerDeps {
   onCreatePeer: (
@@ -37,6 +44,8 @@ export class SignalingHandlerService {
   private readonly roomState = inject(RoomStateService);
   private readonly audio = inject(AudioService);
   private readonly crypto = inject(CryptoService);
+  private readonly dropMonitor = inject(DropMonitorService);
+  private resumeRequested = false;
   private messageSequence = 0;
 
   async handleMessage(
@@ -53,6 +62,9 @@ export class SignalingHandlerService {
         return this.handleJoinError(message, deps);
       case "participant-joined":
         this.handleParticipantJoined(message, deps);
+        return { action: "none" };
+      case "participant-resumed":
+        this.handleParticipantResumed(message, deps);
         return { action: "none" };
       case "participant-left":
         return this.handleParticipantLeft(message);
@@ -86,13 +98,14 @@ export class SignalingHandlerService {
     const selfId = this.getString(message, "selfId");
     this.roomState.setSelfId(selfId);
     this.debug("joined-received", { selfId });
+    const participants = this.getParticipants(message);
+    this.reconcilePeersAfterResume(message, participants);
 
     if (this.audio.microphoneGranted$()) {
       this.ws.startHeartbeat();
       this.ws.setupActivityTracking();
     }
 
-    const participants = this.getParticipants(message);
     const selfIdFinal = this.roomState.getSelfId();
     let createdPeers = 0;
     for (const p of participants) {
@@ -114,6 +127,54 @@ export class SignalingHandlerService {
     });
 
     return { action: "none" };
+  }
+
+  private reconcilePeersAfterResume(
+    message: SignalingMessage,
+    participants: ParticipantInfo[],
+  ): void {
+    if (!this.resumeRequested) return;
+    this.resumeRequested = false;
+
+    if (!this.getBoolean(message, "resumed")) {
+      this.peerConnection.cleanup();
+      return;
+    }
+
+    const present = new Map(participants.map((p) => [p.id, p]));
+    for (const { id } of this.peerConnection.getParticipants()) {
+      const participant = present.get(id);
+      if (participant) {
+        this.peerConnection.updateParticipantMute(id, participant.muted ?? false);
+      } else {
+        this.peerConnection.removeParticipant(id);
+      }
+    }
+  }
+
+  private handleParticipantResumed(
+    message: SignalingMessage,
+    deps: SignalingHandlerDeps,
+  ): void {
+    const id = this.getString(message, "id");
+    if (this.shouldIgnoreFromId(id, "participant-resumed")) return;
+
+    const selfId = this.roomState.getSelfId();
+    const name = this.getString(message, "name", "Guest");
+    const muted = this.getBoolean(message, "muted");
+    const livePeers = message["livePeers"];
+    const keepsMe = Array.isArray(livePeers) && livePeers.includes(selfId);
+
+    if (keepsMe && this.peerConnection.isLivePeer(id)) {
+      this.peerConnection.updateParticipantInfo(id, name, muted);
+      this.debug("participant-resumed-kept", { id });
+      return;
+    }
+
+    const shouldOffer = keepsMe || selfId < id;
+    this.peerConnection.removeParticipant(id);
+    void deps.onCreatePeer(id, name, muted, shouldOffer);
+    this.debug("participant-resumed-recreate-peer", { id, shouldOffer });
   }
 
   private handleJoinError(
@@ -209,11 +270,25 @@ export class SignalingHandlerService {
     const fromId = this.getString(message, "fromId");
     if (this.shouldIgnoreFromId(fromId, "offer")) return;
 
-    if (!this.hasPeer(fromId)) {
+    const sdp = this.getString(message, "sdp");
+    const existing = this.peerConnection
+      .getParticipants()
+      .find((p) => p.id === fromId);
+    const isReplacement =
+      !!existing && this.peerConnection.isOfferFromNewPeer(fromId, sdp);
+    if (isReplacement) this.peerConnection.removeParticipant(fromId);
+
+    const myOfferWins = this.roomState.getSelfId() < fromId;
+    if (myOfferWins && this.peerConnection.hasPendingLocalOffer(fromId)) {
+      this.debug("offer-ignored-crossing", { fromId });
+      return;
+    }
+
+    if (!existing || isReplacement) {
       await deps.onCreatePeer(
         fromId,
-        this.getString(message, "name", "Guest"),
-        this.getBoolean(message, "muted"),
+        existing?.name ?? this.getString(message, "name", "Guest"),
+        existing?.muted ?? this.getBoolean(message, "muted"),
         false,
       );
       this.debug("offer-create-peer-attempted", { fromId });
@@ -228,7 +303,7 @@ export class SignalingHandlerService {
     ) {
       await this.peerConnection.handleOffer(
         fromId,
-        this.getString(message, "sdp"),
+        sdp,
         (msg) => this.ws.sendMessage(msg),
       );
       this.debug("offer-forwarded", { fromId });
@@ -290,12 +365,22 @@ export class SignalingHandlerService {
     return this.peerConnection.getParticipants().some((p) => p.id === id);
   }
 
+  beginResume(): void {
+    this.resumeRequested = true;
+    this.peerConnection.removeNonLivePeers();
+  }
+
+  endResume(): void {
+    this.resumeRequested = false;
+  }
+
   sendJoin(displayName: string, muted: boolean): void {
     this.ws.sendMessage({
       type: "join",
       name: displayName,
       muted,
       protocol: SIGNALING_PROTOCOL_VERSION,
+      ...this.resumeFields(),
     });
   }
 
@@ -315,8 +400,19 @@ export class SignalingHandlerService {
       muted,
       protocol: SIGNALING_PROTOCOL_VERSION,
       response,
+      ...this.resumeFields(),
     });
     return true;
+  }
+
+  private resumeFields(): ResumeFields | Record<string, never> {
+    if (!this.resumeRequested) return {};
+    this.peerConnection.removeNonLivePeers();
+    return {
+      resume: true,
+      livePeers: this.peerConnection.livePeerIds(),
+      dropInfo: this.dropMonitor.snapshot(),
+    };
   }
 
   private getString(

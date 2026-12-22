@@ -152,4 +152,29 @@ describe('PeerOrchestratorService', () => {
       jasmine.any(Function)
     );
   });
+
+  describe('recreation while an earlier creation is in flight', () => {
+    beforeEach(() => {
+      audioMock.getLocalStream.and.returnValue(jasmine.createSpyObj<MediaStream>('MediaStream', ['getAudioTracks']));
+      audioMock.getLocalAudioTrack.and.returnValue({ readyState: 'live' } as MediaStreamTrack);
+      peerConnectionMock.createPeerConnection.and.returnValue(new Promise<void>(() => {}));
+      void service.createPeer('remote-1', 'Alice', false, true);
+    });
+
+    it('removedPeer_IsRecreatedImmediately', () => {
+      peerConnectionMock.getParticipants.and.returnValue([]);
+
+      void service.createPeer('remote-1', 'Alice', false, true);
+
+      expect(peerConnectionMock.createPeerConnection).toHaveBeenCalledTimes(2);
+    });
+
+    it('presentPeer_IsNotCreatedTwice', () => {
+      peerConnectionMock.getParticipants.and.returnValue([{ id: 'remote-1' } as any]);
+
+      void service.createPeer('remote-1', 'Alice', false, true);
+
+      expect(peerConnectionMock.createPeerConnection).toHaveBeenCalledTimes(1);
+    });
+  });
 });

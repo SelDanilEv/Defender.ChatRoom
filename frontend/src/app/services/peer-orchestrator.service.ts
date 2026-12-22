@@ -17,7 +17,7 @@ export class PeerOrchestratorService {
   private readonly ws = inject(WebSocketService);
 
   private readonly pendingPeers = new Map<string, PendingPeer>();
-  private readonly processingPeers = new Set<string>();
+  private readonly processingPeers = new Map<string, symbol>();
 
   async createPeer(
     remoteId: string,
@@ -25,7 +25,7 @@ export class PeerOrchestratorService {
     muted: boolean,
     shouldOffer: boolean
   ): Promise<boolean> {
-    if (this.processingPeers.has(remoteId)) {
+    if (this.processingPeers.has(remoteId) && this.hasPeer(remoteId)) {
       this.pendingPeers.set(remoteId, { id: remoteId, name: remoteName, muted, shouldOffer });
       return false;
     }
@@ -37,7 +37,8 @@ export class PeerOrchestratorService {
       return false;
     }
 
-    this.processingPeers.add(remoteId);
+    const creation = Symbol(remoteId);
+    this.processingPeers.set(remoteId, creation);
     try {
       await this.peerConnection.createPeerConnection(
         remoteId,
@@ -61,7 +62,7 @@ export class PeerOrchestratorService {
       this.pendingPeers.set(remoteId, { id: remoteId, name: remoteName, muted, shouldOffer });
       return false;
     } finally {
-      this.processingPeers.delete(remoteId);
+      if (this.processingPeers.get(remoteId) === creation) this.processingPeers.delete(remoteId);
     }
   }
 

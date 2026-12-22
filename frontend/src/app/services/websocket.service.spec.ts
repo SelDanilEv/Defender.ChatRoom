@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { Subscription } from 'rxjs';
 
+import { DropMonitorService } from './drop-monitor.service';
 import { WebSocketService } from './websocket.service';
 
 class MockWebSocket {
@@ -131,6 +132,13 @@ describe('WebSocketService', () => {
     expect(MockWebSocket.instances.length).toBe(3);
     expect(service.getReconnectAttempts()).toBe(2);
   });
+
+  const dropJoinedSocket = (): void => {
+    service.connect('client-1');
+    MockWebSocket.instances[0].open();
+    service.acknowledgeRejoin();
+    MockWebSocket.instances[0].close(1006, 'network');
+  };
 
   const expectSessionStoppedAsReplaced = (socketCount: number): void => {
     jasmine.clock().tick(60000);
@@ -270,7 +278,7 @@ describe('WebSocketService', () => {
     expect(replacement.closeArgs).toEqual([]);
 
     jasmine.clock().tick(1);
-    expect(replacement.closeArgs).toEqual([1000, 'Rejoin acknowledgement timed out']);
+    expect(replacement.closeArgs).toEqual([4000, 'Rejoin acknowledgement timed out']);
     expect((service as any).ws).toBeUndefined();
 
     jasmine.clock().tick(1999);
@@ -279,23 +287,188 @@ describe('WebSocketService', () => {
     expect(MockWebSocket.instances.length).toBe(3);
   });
 
-  it('reconnectExhaustion_EmitsOneTerminalIssueAfterFiveAttempts', () => {
-    service.connect('client-1');
-    MockWebSocket.instances[0].open();
-    service.acknowledgeRejoin();
-    MockWebSocket.instances[0].close(1006, 'network');
+  it('reconnectExhaustion_EmitsOneTerminalIssueAfterFourteenAttempts', () => {
+    const delays = [1000, 2000, 4000, 8000, ...Array<number>(10).fill(10000)];
+    dropJoinedSocket();
 
-    for (const [index, delay] of [1000, 2000, 4000, 8000, 10000].entries()) {
-      jasmine.clock().tick(delay);
+    for (const [index, delay] of delays.entries()) {
+      jasmine.clock().tick(delay - 1);
+      expect(MockWebSocket.instances.length).toBe(index + 1);
+      jasmine.clock().tick(1);
       expect(MockWebSocket.instances.length).toBe(index + 2);
+      expect(service.getReconnectAttempts()).toBe(index + 1);
+      expect(terminalIssues).toEqual([]);
       MockWebSocket.instances[index + 1].close(1006, 'network');
     }
 
-    expect(service.getReconnectAttempts()).toBe(5);
+    expect(delays.reduce((total, delay) => total + delay, 0)).toBe(115000);
+    expect(service.getMaxReconnectAttempts()).toBe(14);
     expect(terminalIssues).toEqual(['room.failedToReconnect']);
 
     jasmine.clock().tick(60000);
     expect(terminalIssues).toEqual(['room.failedToReconnect']);
+    expect(MockWebSocket.instances.length).toBe(15);
+  });
+
+  it('hungConnectingSocket_IsAbandonedAfterTenSecondsAndCountsAsFailedAttempt', () => {
+    dropJoinedSocket();
+    jasmine.clock().tick(1000);
+    const hung = MockWebSocket.instances[1];
+
+    jasmine.clock().tick(9999);
+    expect(hung.closeArgs).toEqual([]);
+    jasmine.clock().tick(1);
+
+    expect(hung.closeArgs[0]).toBe(4000);
+    expect(service.getStatus()).toBe('reconnecting');
+    expect(service.getReconnectAttempts()).toBe(1);
+    jasmine.clock().tick(2000);
+    expect(MockWebSocket.instances.length).toBe(3);
+    expect(service.getReconnectAttempts()).toBe(2);
+  });
+
+  it('hungFirstConnection_IsAbandonedAndRetried', () => {
+    service.connect('client-1');
+
+    jasmine.clock().tick(11000);
+
+    expect(MockWebSocket.instances.length).toBe(2);
+  });
+
+  it('openSocket_IsNotAbandonedByTheConnectTimeout', () => {
+    service.connect('client-1');
+    MockWebSocket.instances[0].open();
+
+    jasmine.clock().tick(60000);
+
+    expect(MockWebSocket.instances.length).toBe(1);
+    expect(service.getStatus()).toBe('connected');
+  });
+
+  describe('early retry triggers', () => {
+    const comeOnline = (): void => { window.dispatchEvent(new Event('online')); };
+    const changeVisibility = (): void => { document.dispatchEvent(new Event('visibilitychange')); };
+
+    it('online_RetriesPendingAttemptImmediatelyWithoutParallelSockets', () => {
+      dropJoinedSocket();
+
+      comeOnline();
+      expect(MockWebSocket.instances.length).toBe(2);
+
+      comeOnline();
+      changeVisibility();
+      jasmine.clock().tick(5000);
+      expect(MockWebSocket.instances.length).toBe(2);
+    });
+
+    it('becomingVisible_RetriesPendingAttemptImmediately', () => {
+      spyOnProperty(document, 'visibilityState', 'get').and.returnValue('visible');
+      dropJoinedSocket();
+
+      changeVisibility();
+
+      expect(MockWebSocket.instances.length).toBe(2);
+    });
+
+    it('becomingHidden_DoesNotRetry', () => {
+      spyOnProperty(document, 'visibilityState', 'get').and.returnValue('hidden');
+      dropJoinedSocket();
+
+      changeVisibility();
+
+      expect(MockWebSocket.instances.length).toBe(1);
+    });
+
+    it('repeatedEarlyRetries_DoNotConsumeTheAttemptBudget', () => {
+      dropJoinedSocket();
+
+      for (let index = 0; index < 30; index++) {
+        comeOnline();
+        MockWebSocket.instances[MockWebSocket.instances.length - 1].close(1006, 'network');
+      }
+
+      expect(MockWebSocket.instances.length).toBe(31);
+      expect(service.getReconnectAttempts()).toBe(0);
+      expect(terminalIssues).toEqual([]);
+      jasmine.clock().tick(1000);
+      expect(MockWebSocket.instances.length).toBe(32);
+      expect(service.getReconnectAttempts()).toBe(1);
+    });
+
+    it('whenConnectedOrDisconnected_DoNothing', () => {
+      service.connect('client-1');
+      MockWebSocket.instances[0].open();
+      service.acknowledgeRejoin();
+      comeOnline();
+      expect(MockWebSocket.instances.length).toBe(1);
+
+      MockWebSocket.instances[0].close(1006, 'network');
+      service.disconnect();
+      comeOnline();
+      changeVisibility();
+
+      expect(MockWebSocket.instances.length).toBe(1);
+    });
+
+    it('disconnectAndTerminalIssue_RemoveListeners', () => {
+      const removeFromWindow = spyOn(window, 'removeEventListener').and.callThrough();
+      const removeFromDocument = spyOn(document, 'removeEventListener').and.callThrough();
+      service.connect('client-1');
+      MockWebSocket.instances[0].open();
+
+      service.disconnect();
+
+      expect(removeFromWindow).toHaveBeenCalledWith('online', jasmine.any(Function));
+      expect(removeFromDocument).toHaveBeenCalledWith('visibilitychange', jasmine.any(Function));
+    });
+  });
+
+  describe('drop measurement', () => {
+    let monitor: DropMonitorService;
+
+    beforeEach(() => {
+      monitor = TestBed.inject(DropMonitorService);
+    });
+
+    it('closeOfAJoinedSocket_StartsMeasuringWithItsCloseCode', () => {
+      const begin = spyOn(monitor, 'begin').and.callThrough();
+      dropJoinedSocket();
+
+      expect(begin).toHaveBeenCalledOnceWith(1006);
+    });
+
+    it('errorFollowedByClose_KeepsTheCloseCode', () => {
+      service.connect('client-1');
+      const socket = MockWebSocket.instances[0];
+      socket.open();
+      service.acknowledgeRejoin();
+
+      socket.onerror?.();
+      socket.onclose?.({ code: 1006 } as CloseEvent);
+
+      expect(monitor.snapshot().closeCode).toBe(1006);
+    });
+
+    it('lossBeforeFirstJoin_IsNotMeasured', () => {
+      const begin = spyOn(monitor, 'begin').and.callThrough();
+      service.connect('client-1');
+      MockWebSocket.instances[0].open();
+
+      MockWebSocket.instances[0].close(1006, 'network');
+
+      expect(begin).not.toHaveBeenCalled();
+    });
+
+    it('completedRejoin_EndsMeasuring', () => {
+      dropJoinedSocket();
+      jasmine.clock().tick(1000);
+      MockWebSocket.instances[1].open();
+      const end = spyOn(monitor, 'end').and.callThrough();
+
+      service.acknowledgeRejoin();
+
+      expect(end).toHaveBeenCalled();
+    });
   });
 
   it('staleSocketClose_CannotResetSuccessfulSocket', () => {

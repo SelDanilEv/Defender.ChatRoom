@@ -152,7 +152,8 @@ flowchart TB
 
 - **Entry**: `Program.cs` maps `/ws` (WebSocket) and `/reset` (HTTP). Optional `clientId` in query; otherwise server generates a GUID.
 - **One connection per client ID**: tabs of one browser share `clientId`. A new connection closes the old socket with status `4001`; that tab stops without reconnecting and shows that the room was opened in another tab. Other close codes still reconnect.
-- **Per connection**: Add to `WebSocketConnectionService`, send challenge if passphrase is configured, then run `WebSocketHandlerService` (receive loop, heartbeat, inactivity). On close/error, `CleanupConnection` removes from `RoomService` and broadcasts `participant-left`.
+- **Per connection**: Add to `WebSocketConnectionService`, send challenge if passphrase is configured, then run `WebSocketHandlerService` (receive loop, heartbeat, inactivity). On close 1000/1001, `CleanupConnection` removes from `RoomService` and broadcasts `participant-left`. On any other loss the participant is held for `Room__DisconnectGraceSeconds` (default 45) without a broadcast, and `participant-left` follows only if no join completes in time.
+- **Session resume**: the client retries after 1, 2, 4, 8 s and then every 10 s (14 attempts, about 115 s). A returning page sends `resume: true`, keeps live peer connections, and the others receive `participant-resumed`, so audio that still flows is not interrupted.
 - **Signaling**: All JSON message types (`join`, `join-response`, `leave`, `heartbeat`, `mute`, `offer`, `answer`, `ice`) are handled in `SignalingService`; room state in `RoomService`, forwarding to specific clients via `WebSocketConnectionService`.
 
 ---
@@ -198,7 +199,7 @@ flowchart TB
 ```
 
 - **Welcome**: Collects display name and optional passphrase; navigates to `/room` with `history.state`.
-- **Room**: On init, gets stable `clientId`, connects WebSocket, initializes room state, cleans up previous peer state. Subscribes to `WebSocketService.messages$` and handles all signaling (joined, participant-joined/left/mute, offer/answer/ice, challenge, join-error, kicked). Creates one RTCPeerConnection per other participant; “offerer” is chosen by `selfId < peerId`. Audio is managed by `AudioService` and `PeerConnectionService`.
+- **Room**: On init, gets stable `clientId`, connects WebSocket, initializes room state, cleans up previous peer state. Subscribes to `WebSocketService.messages$` and handles all signaling (joined, participant-joined/left/resumed/mute, offer/answer/ice, challenge, join-error, kicked). Creates one RTCPeerConnection per other participant; “offerer” is chosen by `selfId < peerId`. Audio is managed by `AudioService` and `PeerConnectionService`.
 
 ---
 
@@ -236,6 +237,11 @@ sequenceDiagram
     C->>S: { type: "ice", toId, candidate }
     S->>Target: { type: "ice", fromId, candidate }
 
+    Note over C,S: Resume after a short loss
+    C->>S: { type: "join", name, muted, resume: true, livePeers[], dropInfo }
+    S->>Others: { type: "participant-resumed", id, name, muted, livePeers[] }
+    S->>C: { type: "joined", selfId, participants[], resumed: true }
+
     Note over C,S: Leave / kick
     C->>S: { type: "leave" }
     S->>Others: { type: "participant-left", id, reason }
@@ -247,10 +253,11 @@ sequenceDiagram
 | `challenge` | S→C | Send one-time challenge when passphrase is set. |
 | `join` | C→S | Join room (no passphrase). |
 | `join-response` | C→S | Join with passphrase proof: `sha256(sha256(passphrase) + challenge)`. |
-| `joined` | S→C | Confirm join; includes `selfId` and current `participants`. |
+| `joined` | S→C | Confirm join; includes `selfId`, current `participants` and `resumed`. |
 | `join-error` | S→C | Invalid passphrase, missing challenge, or `code: "client-outdated"` when `join`/`join-response` lacks `protocol` >= `SignalingService.MinimumClientProtocol`. |
 | `participant-joined` | S→C | New participant; others create peer connection. |
 | `participant-left` | S→C | Someone left; remove peer. |
+| `participant-resumed` | S→C | Someone returned within the grace period; keep the peer if both sides still see it live, otherwise recreate it. |
 | `participant-mute` | S→C | Mute state change. |
 | `offer` / `answer` / `ice` | C↔S | Relayed to `toId`/`fromId` for WebRTC. |
 | `heartbeat` | C→S | Keep-alive; server updates `LastSeen`. |
@@ -349,7 +356,7 @@ flowchart LR
 
 - **docker-compose**: `frontend` exposes 8083, serves static assets and proxies `/ws` and `/reset` to `backend:8080`.
 - **Backend**: Listens on `http://0.0.0.0:8080`; no direct exposure to host unless you map ports.
-- **Config**: Room options (e.g. passphrase, inactivity, heartbeat) via `appsettings.json` or environment variables (`Room__Passphrase`, etc.). `/reset` requires passphrase to be set and accepts it in query or JSON body; it disconnects all clients and clears `RoomService`.
+- **Config**: Room options (e.g. passphrase, inactivity, heartbeat, disconnect grace) via `appsettings.json` or environment variables (`Room__Passphrase`, `Room__DisconnectGraceSeconds` (default 45), etc.). `/reset` requires passphrase to be set and accepts it in query or JSON body; it disconnects all clients and clears `RoomService`.
 
 ---
 

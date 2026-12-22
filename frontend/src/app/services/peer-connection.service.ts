@@ -15,6 +15,8 @@ interface PendingIceCandidate {
   retries: number;
 }
 
+type IdentifiedDescription = RTCSessionDescriptionInit & { offerId?: string };
+
 interface PeerConfig {
   remoteName: string;
   muted: boolean;
@@ -52,6 +54,7 @@ export class PeerConnectionService {
   private readonly pendingCreates = new Set<string>();
   private readonly pendingOffers = new Map<string, string>();
   private readonly pendingAnswers = new Map<string, string>();
+  private readonly currentOfferIds = new Map<string, string>();
   private readonly processingOffers = new Set<string>();
   private readonly processingAnswers = new Set<string>();
   private readonly iceQueues = new Map<string, PendingIceCandidate[]>();
@@ -163,7 +166,7 @@ export class PeerConnectionService {
         if (!this.isCurrentPeer(remoteId, pc, generation)) return;
         await pc.setLocalDescription(offer);
         if (!this.isCurrentPeer(remoteId, pc, generation)) return;
-        sendMessage({ type: 'offer', toId: remoteId, sdp: JSON.stringify(offer) });
+        sendMessage({ type: 'offer', toId: remoteId, sdp: this.serializeNewOffer(remoteId, offer) });
       }
 
       await this.drainIceQueue(remoteId, generation);
@@ -201,7 +204,7 @@ export class PeerConnectionService {
 
     this.processingOffers.add(fromId);
     try {
-      const offer = JSON.parse(sdp) as RTCSessionDescriptionInit;
+      const offer = JSON.parse(sdp) as IdentifiedDescription;
       if (offer.type !== 'offer') return;
 
       await pc.setRemoteDescription(offer);
@@ -209,7 +212,7 @@ export class PeerConnectionService {
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
       if (!this.isCurrentPeer(fromId, pc, generation)) return;
-      sendMessage({ type: 'answer', toId: fromId, sdp: JSON.stringify(answer) });
+      sendMessage({ type: 'answer', toId: fromId, sdp: this.serializeDescription(answer, offer.offerId) });
       await this.drainIceQueue(fromId, generation);
     } catch {
       if (!this.isCurrentPeer(fromId, pc, generation)) return;
@@ -238,6 +241,8 @@ export class PeerConnectionService {
   }
 
   async handleAnswer(fromId: string, sdp: string): Promise<void> {
+    if (this.isAnswerToEarlierOffer(fromId, sdp)) return;
+
     if (this.processingAnswers.has(fromId)) {
       this.pendingAnswers.set(fromId, sdp);
       return;
@@ -548,7 +553,7 @@ export class PeerConnectionService {
       if (!this.isCurrentPeer(remoteId, peerConnection, generation)) return true;
       await peerConnection.setLocalDescription(offer);
       if (!this.isCurrentPeer(remoteId, peerConnection, generation)) return true;
-      config.sendMessage({ type: 'offer', toId: remoteId, sdp: JSON.stringify(offer) });
+      config.sendMessage({ type: 'offer', toId: remoteId, sdp: this.serializeNewOffer(remoteId, offer) });
       return true;
     } catch {
       return false;
@@ -660,6 +665,71 @@ export class PeerConnectionService {
     });
   }
 
+  isLivePeer(id: string): boolean {
+    const pc = this.participants().find(p => p.id === id)?.peerConnection;
+    return !!pc
+      && pc.connectionState === 'connected'
+      && (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed')
+      && pc.signalingState === 'stable';
+  }
+
+  livePeerIds(): string[] {
+    return this.participants().map(p => p.id).filter(id => this.isLivePeer(id));
+  }
+
+  removeNonLivePeers(): void {
+    this.participants()
+      .filter(p => !this.isLivePeer(p.id))
+      .forEach(p => this.removeParticipant(p.id));
+  }
+
+  isOfferFromNewPeer(id: string, sdp: string): boolean {
+    const pc = this.participants().find(p => p.id === id)?.peerConnection;
+    const current = this.readFingerprint(pc?.remoteDescription?.sdp);
+    const offered = this.readFingerprint(this.readDescription(sdp)?.sdp);
+    return !!current && !!offered && current !== offered;
+  }
+
+  hasPendingLocalOffer(id: string): boolean {
+    const isCreatingOffer = this.pendingCreates.has(id) && this.peerConfigs.get(id)?.shouldOffer === true;
+    const pc = this.participants().find(p => p.id === id)?.peerConnection;
+    return isCreatingOffer || pc?.signalingState === 'have-local-offer';
+  }
+
+  updateParticipantInfo(id: string, name: string, muted: boolean): void {
+    const config = this.peerConfigs.get(id);
+    if (config) Object.assign(config, { remoteName: name, muted });
+    this.participants.update(list => list.map(p => (p.id === id ? { ...p, name } : p)));
+    this.updateParticipantMute(id, muted);
+  }
+
+  private serializeNewOffer(remoteId: string, offer: RTCSessionDescriptionInit): string {
+    const offerId = crypto.randomUUID();
+    this.currentOfferIds.set(remoteId, offerId);
+    return this.serializeDescription(offer, offerId);
+  }
+
+  private serializeDescription({ type, sdp }: RTCSessionDescriptionInit, offerId?: string): string {
+    return JSON.stringify({ type, sdp, offerId });
+  }
+
+  private isAnswerToEarlierOffer(remoteId: string, answer: string): boolean {
+    const offerId = this.readDescription(answer)?.offerId;
+    return offerId !== undefined && offerId !== this.currentOfferIds.get(remoteId);
+  }
+
+  private readDescription(description: string): IdentifiedDescription | undefined {
+    try {
+      return (JSON.parse(description) as IdentifiedDescription | null) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private readFingerprint(sdp: string | undefined): string | undefined {
+    return sdp?.match(/^a=fingerprint:(.+)$/m)?.[1].trim().toLowerCase();
+  }
+
   getParticipants(): Participant[] {
     return [...this.participants()];
   }
@@ -699,11 +769,13 @@ export class PeerConnectionService {
     this.peerGenerations.set(id, (this.peerGenerations.get(id) ?? 0) + 1);
     this.clearDisconnectedTimer(id);
     this.clearRecoveryTimer(id);
+    this.pendingCreates.delete(id);
     this.recoveryInFlight.delete(id);
     this.recoveryAttempts.delete(id);
     this.peerConfigs.delete(id);
     this.pendingOffers.delete(id);
     this.pendingAnswers.delete(id);
+    this.currentOfferIds.delete(id);
     this.processingOffers.delete(id);
     this.processingAnswers.delete(id);
     this.iceDrainGates.delete(id);
@@ -726,6 +798,7 @@ export class PeerConnectionService {
     this.pendingCreates.clear();
     this.pendingOffers.clear();
     this.pendingAnswers.clear();
+    this.currentOfferIds.clear();
     this.processingOffers.clear();
     this.processingAnswers.clear();
     this.iceQueues.clear();

@@ -62,6 +62,7 @@ export class RoomComponent implements OnInit, OnDestroy {
 
   private clientId = '';
   private joinHandled = false;
+  private hasCompletedJoin = false;
   private joinSent = false;
   private isProcessingJoin = false;
   private isSubmittingChallenge = false;
@@ -298,11 +299,15 @@ export class RoomComponent implements OnInit, OnDestroy {
     if (this.roomState.getIsLeaving() || this.hasDroppedFromCall) return;
     this.roomGeneration++;
     this.challengeSubmissionToken++;
-    const completedInitialJoin = this.joinHandled;
+    this.hasCompletedJoin ||= this.joinHandled;
 
-    this.peerConnection.cleanup();
+    if (this.hasCompletedJoin) {
+      this.signalingHandler.beginResume();
+    } else {
+      this.peerConnection.cleanup();
+      this.roomState.setSelfId('');
+    }
     this.peerOrchestrator.reset();
-    this.roomState.setSelfId('');
     this.roomState.setPendingChallenge('');
     this.roomState.setAwaitingChallenge(false);
     this.joinHandled = false;
@@ -314,7 +319,7 @@ export class RoomComponent implements OnInit, OnDestroy {
         this.rejoinWhileMicrophoneInterrupted();
         return;
       }
-      if (completedInitialJoin) void this.dropCurrentUser('room.micTrackEnded');
+      if (this.hasCompletedJoin) void this.dropCurrentUser('room.micTrackEnded');
       return;
     }
     this.resendRetainedJoin();
@@ -528,7 +533,9 @@ export class RoomComponent implements OnInit, OnDestroy {
       this.isProcessingJoin = false;
       this.isSubmittingChallenge = false;
       this.joinHandled = false;
+      this.hasCompletedJoin = false;
       this.joinSent = false;
+      this.signalingHandler.endResume();
       this.peerOrchestrator.reset();
       this.ws.disconnect();
       this.peerConnection.cleanup();

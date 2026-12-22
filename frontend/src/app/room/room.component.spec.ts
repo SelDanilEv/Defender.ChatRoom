@@ -122,7 +122,7 @@ describe('RoomComponent reconnect handling', () => {
 
     signalingMock = jasmine.createSpyObj<any>(
       'SignalingHandlerService',
-      ['handleMessage', 'sendJoin', 'sendJoinResponse']
+      ['handleMessage', 'sendJoin', 'sendJoinResponse', 'beginResume', 'endResume']
     );
     (signalingMock.handleMessage as jasmine.Spy).and.resolveTo({ action: 'none' });
     (signalingMock.sendJoinResponse as jasmine.Spy).and.resolveTo(true);
@@ -210,6 +210,51 @@ describe('RoomComponent reconnect handling', () => {
     expect(signalingMock.sendJoin).toHaveBeenCalledWith('Alice', false);
     expect(audioMock.cleanup).not.toHaveBeenCalled();
     expect(audioMock.getLocalStream()).toBe(localStream);
+  });
+
+  const completeInitialJoin = async (): Promise<void> => {
+    messages$.next({ type: 'joined', selfId: 'client-1', participants: [] });
+    await Promise.resolve();
+    await Promise.resolve();
+    peerConnectionMock.cleanup.calls.reset();
+    peerOrchestratorMock.reset.calls.reset();
+    roomStateMock.setSelfId.calls.reset();
+    signalingMock.sendJoin.calls.reset();
+  };
+
+  it('reconnectBeforeInitialJoin_DoesNotStartAResume', () => {
+    rejoinRequired$.next();
+
+    expect(signalingMock.beginResume).not.toHaveBeenCalled();
+  });
+
+  it('reconnectAfterCompletedJoin_KeepsLivePeersAndSelfIdAndResumes', async () => {
+    await completeInitialJoin();
+
+    rejoinRequired$.next();
+
+    expect(signalingMock.beginResume).toHaveBeenCalledTimes(1);
+    expect(peerConnectionMock.cleanup).not.toHaveBeenCalled();
+    expect(roomStateMock.setSelfId).not.toHaveBeenCalled();
+    expect(peerOrchestratorMock.reset).toHaveBeenCalledTimes(1);
+    expect(signalingMock.sendJoin).toHaveBeenCalledOnceWith('Alice', false);
+    expect(audioMock.cleanup).not.toHaveBeenCalled();
+  });
+
+  it('secondLossBeforeResumeCompletes_StillResumes', async () => {
+    await completeInitialJoin();
+
+    rejoinRequired$.next();
+    rejoinRequired$.next();
+
+    expect(signalingMock.beginResume).toHaveBeenCalledTimes(2);
+    expect(peerConnectionMock.cleanup).not.toHaveBeenCalled();
+  });
+
+  it('leavingTheRoom_EndsTheResume', () => {
+    (component as any).cleanup();
+
+    expect(signalingMock.endResume).toHaveBeenCalled();
   });
 
   it('reconnectBeforeInitialJoin_WaitsForMicrophoneAndJoinsOnceAfterGrant', async () => {
