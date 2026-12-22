@@ -1,6 +1,8 @@
 import { Injectable, computed, signal } from '@angular/core';
 import { Observable, Subject } from 'rxjs';
 
+import { SESSION_REPLACED_CLOSE_CODE } from '../models/signaling';
+
 export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected' | 'reconnecting';
 export type ConnectionQuality = 'good' | 'poor' | 'unstable';
 
@@ -209,8 +211,12 @@ export class WebSocketService {
       this.connectionQuality.set('poor');
       this.handleSocketFailure(socket, generation);
     };
-    socket.onclose = () => {
+    socket.onclose = event => {
       if (!this.isCurrentSocket(socket, generation)) return;
+      if (event.code === SESSION_REPLACED_CLOSE_CODE) {
+        this.stopReplacedSession();
+        return;
+      }
       this.isConnecting = false;
       this.handleSocketFailure(socket, generation);
     };
@@ -228,7 +234,7 @@ export class WebSocketService {
     if (!this.sessionIntent || this.reconnectTimer !== undefined) return;
     const attempt = this.reconnectAttempts();
     if (attempt >= this.maxReconnectAttempts) {
-      this.emitTerminalIssue();
+      this.emitTerminalIssue('room.failedToReconnect');
       return;
     }
     this.connectionStatus.set('reconnecting');
@@ -243,7 +249,12 @@ export class WebSocketService {
     this.reconnectTimer = timer;
   }
 
-  private emitTerminalIssue(): void {
+  private stopReplacedSession(): void {
+    this.disconnect();
+    this.emitTerminalIssue('room.openedInAnotherTab');
+  }
+
+  private emitTerminalIssue(issueKey: string): void {
     if (this.terminalIssueEmitted) return;
     this.terminalIssueEmitted = true;
     this.sessionIntent = false;
@@ -252,7 +263,7 @@ export class WebSocketService {
     this.isConnecting = false;
     this.clearRejoinDeadline();
     this.connectionStatus.set('disconnected');
-    this.terminalIssueSubject.next('room.failedToReconnect');
+    this.terminalIssueSubject.next(issueKey);
   }
 
   private flushMessageQueue(socket: WebSocket, generation: number): void {

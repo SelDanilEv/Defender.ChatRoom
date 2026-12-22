@@ -49,6 +49,7 @@ const translations: { [lang: string]: { [key: string]: string } } = {
     'room.participantLeftDisconnected': '{{name}} disconnected.',
     'room.participantLeftReconnected': '{{name}} reconnected from another tab.',
     'room.failedToReconnect': 'Failed to reconnect after multiple attempts. Please refresh the page.',
+    'room.openedInAnotherTab': 'The room was opened in another tab. Only one tab can stay connected.',
     'common.error': 'Error',
     'common.language': 'Language'
   },
@@ -98,6 +99,7 @@ const translations: { [lang: string]: { [key: string]: string } } = {
     'room.participantLeftDisconnected': '{{name}} отключился(ась).',
     'room.participantLeftReconnected': '{{name}} переподключился(ась) с другой вкладки.',
     'room.failedToReconnect': 'Не удалось переподключиться после нескольких попыток. Обновите страницу.',
+    'room.openedInAnotherTab': 'Комната открыта в другой вкладке. Подключённой может быть только одна вкладка.',
     'common.error': 'Ошибка',
     'common.language': 'Язык'
   },
@@ -147,6 +149,7 @@ const translations: { [lang: string]: { [key: string]: string } } = {
     'room.participantLeftDisconnected': '{{name}} адключыўся(лася).',
     'room.participantLeftReconnected': '{{name}} перападключыўся(лася) з іншай укладкі.',
     'room.failedToReconnect': 'Не ўдалося перападключыцца пасля некалькіх спроб. Абнавіце старонку.',
+    'room.openedInAnotherTab': 'Пакой адкрыты ў іншай укладцы. Падключанай можа быць толькі адна ўкладка.',
     'common.error': 'Памылка',
     'common.language': 'Мова'
   }

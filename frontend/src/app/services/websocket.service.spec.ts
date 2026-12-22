@@ -132,6 +132,67 @@ describe('WebSocketService', () => {
     expect(service.getReconnectAttempts()).toBe(2);
   });
 
+  const expectSessionStoppedAsReplaced = (socketCount: number): void => {
+    jasmine.clock().tick(60000);
+
+    expect(MockWebSocket.instances.length).toBe(socketCount);
+    expect(service.getStatus()).toBe('disconnected');
+    expect(terminalIssues).toEqual(['room.openedInAnotherTab']);
+    expect((service as any).ws).toBeUndefined();
+  };
+
+  it('replacedCloseAfterJoin_NeverReconnects', () => {
+    service.connect('client-1');
+    const first = MockWebSocket.instances[0];
+    first.open();
+    service.acknowledgeRejoin();
+    service.startHeartbeat();
+
+    first.close(4001, 'Replaced by new connection');
+
+    expectSessionStoppedAsReplaced(1);
+    expect((service as any).heartbeatInterval).toBeUndefined();
+    expect((service as any).messageQueue).toEqual([]);
+  });
+
+  it('replacedCloseBeforeFirstJoin_NeverReconnects', () => {
+    service.connect('client-1');
+    const first = MockWebSocket.instances[0];
+    first.open();
+
+    first.close(4001, 'Replaced by new connection');
+
+    expectSessionStoppedAsReplaced(1);
+  });
+
+  it('replacedCloseWhileRejoining_NeverReconnects', () => {
+    service.connect('client-1');
+    const first = MockWebSocket.instances[0];
+    first.open();
+    service.acknowledgeRejoin();
+    first.close(1006, 'network');
+    jasmine.clock().tick(1000);
+    const replacement = MockWebSocket.instances[1];
+    replacement.open();
+
+    replacement.close(4001, 'Replaced by new connection');
+
+    expectSessionStoppedAsReplaced(2);
+  });
+
+  it('normalServerClose_StillReconnects', () => {
+    service.connect('client-1');
+    const first = MockWebSocket.instances[0];
+    first.open();
+    service.acknowledgeRejoin();
+
+    first.close(1000, 'Inactivity');
+    jasmine.clock().tick(1000);
+
+    expect(MockWebSocket.instances.length).toBe(2);
+    expect(terminalIssues).toEqual([]);
+  });
+
   it('reconnectOpen_WaitsForRejoinAcknowledgement', () => {
     service.connect('client-1');
     const first = MockWebSocket.instances[0];
