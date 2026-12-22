@@ -67,7 +67,8 @@ Example `appsettings.json`:
   "Room": {
     "Passphrase": "",
     "InactivityMinutes": 5,
-    "HeartbeatSeconds": 30
+    "HeartbeatSeconds": 30,
+    "DisconnectGraceSeconds": 45
   }
 }
 ```
@@ -79,6 +80,7 @@ Environment variables can be set in `docker-compose.yml` or as system environmen
 - `Room__Passphrase` - Optional passphrase required to join the room (if not set, no passphrase is required)
 - `Room__InactivityMinutes` - Minutes before inactive users are kicked (default: 5)
 - `Room__HeartbeatSeconds` - Heartbeat interval in seconds (default: 30)
+- `Room__DisconnectGraceSeconds` - Seconds a participant stays in the room after an abrupt connection loss, waiting for the client to resume (default: 45)
 - `ASPNETCORE_URLS` - Backend URL binding (default: `http://0.0.0.0:8080`)
 
 **Note:** For environment variables, use double underscore `__` to represent nested configuration (e.g., `Room__Passphrase` maps to `Room.Passphrase` in the config file).

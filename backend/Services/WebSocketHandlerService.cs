@@ -28,19 +28,22 @@ public class WebSocketHandlerService
     private readonly WebSocketConnectionService _connectionService;
     private readonly RoomOptions _roomOptions;
     private readonly WebSocketMessageService _messageService;
+    private readonly DisconnectGraceService _disconnectGraceService;
 
     public WebSocketHandlerService(
         SignalingService signalingService,
         RoomService roomService,
         WebSocketConnectionService connectionService,
         IOptions<RoomOptions> roomOptions,
-        WebSocketMessageService messageService)
+        WebSocketMessageService messageService,
+        DisconnectGraceService disconnectGraceService)
     {
         _signalingService = signalingService;
         _roomService = roomService;
         _connectionService = connectionService;
         _roomOptions = roomOptions.Value;
         _messageService = messageService;
+        _disconnectGraceService = disconnectGraceService;
     }
 
     public async Task HandleWebSocketAsync(string connectionId, WebSocket ws)
@@ -70,6 +73,11 @@ public class WebSocketHandlerService
                         var elapsed = DateTime.UtcNow - participant.LastSeen;
                         if (elapsed.TotalMinutes >= _roomOptions.InactivityMinutes)
                         {
+                            await _connectionService.ExecuteIfCurrentAsync(connectionId, ws, () =>
+                            {
+                                RemoveAndAnnounce(connectionId);
+                                return Task.CompletedTask;
+                            });
                             using var inactivityCancellation = _messageService.CreateBoundedCancellationTokenSource(cts.Token);
                             await _messageService.SendMessageAsync(
                                 ws,
@@ -244,16 +252,13 @@ public class WebSocketHandlerService
     {
         var removed = _connectionService.RemoveConnection(connectionId, ws, () =>
         {
-            var participant = _roomService.GetParticipant(connectionId);
-            if (participant != null)
+            if (IsDeliberateClientClose(ws.CloseStatus))
             {
-                Console.WriteLine($"Cleaning up connection for {participant.Name} (ID: {connectionId})");
-                _roomService.RemoveParticipant(connectionId);
-                _signalingService.BroadcastParticipantLeft(connectionId, participant.Name, "disconnect");
+                RemoveAndAnnounce(connectionId);
             }
             else
             {
-                Console.WriteLine($"Cleaning up connection for ID: {connectionId} (participant already removed)");
+                _disconnectGraceService.Begin(connectionId);
             }
         });
 
@@ -264,5 +269,22 @@ public class WebSocketHandlerService
         }
 
         Console.WriteLine($"Connection {connectionId} removed from connection service");
+    }
+
+    private static bool IsDeliberateClientClose(WebSocketCloseStatus? closeStatus) =>
+        closeStatus is WebSocketCloseStatus.NormalClosure or WebSocketCloseStatus.EndpointUnavailable;
+
+    private void RemoveAndAnnounce(string connectionId)
+    {
+        var participant = _roomService.GetParticipant(connectionId);
+        if (participant == null)
+        {
+            Console.WriteLine($"Cleaning up connection for ID: {connectionId} (participant already removed)");
+            return;
+        }
+
+        Console.WriteLine($"Cleaning up connection for {participant.Name} (ID: {connectionId})");
+        _roomService.RemoveParticipant(connectionId);
+        _signalingService.BroadcastParticipantLeft(connectionId, participant.Name, "disconnect");
     }
 }

@@ -19,6 +19,7 @@ public class FakeWebSocket : WebSocket
     private readonly Queue<ReceiveFrame> _receiveFrames = new();
     private readonly object _receiveGuard = new();
     private readonly List<string> _sentTextMessages = new();
+    private WebSocketCloseStatus? _receivedCloseStatus;
 
     public int ConcurrentSendCount { get; private set; }
     public int MaxObservedConcurrentSends { get; private set; }
@@ -40,7 +41,7 @@ public class FakeWebSocket : WebSocket
 
     private readonly object _sendGuard = new();
 
-    public override WebSocketCloseStatus? CloseStatus => CapturedCloseStatus;
+    public override WebSocketCloseStatus? CloseStatus => _receivedCloseStatus;
     public override string? CloseStatusDescription => CapturedCloseStatusDescription;
     public override WebSocketState State => _state;
     public override string? SubProtocol => null;
@@ -83,6 +84,11 @@ public class FakeWebSocket : WebSocket
             {
                 frame.Payload.AsSpan(frame.Offset, count).CopyTo(buffer.AsSpan());
                 frame.Offset += count;
+            }
+
+            if (frame.MessageType == WebSocketMessageType.Close)
+            {
+                _receivedCloseStatus = frame.CloseStatus;
             }
 
             var endOfMessage = frame.Offset >= frame.Payload.Length && frame.EndOfMessage;

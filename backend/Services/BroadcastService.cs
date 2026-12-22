@@ -1,3 +1,5 @@
+using System.Net.WebSockets;
+
 namespace Defender.ChatRoom.Services;
 
 public class BroadcastService
@@ -18,25 +20,48 @@ public class BroadcastService
 
     public void BroadcastToParticipants(string excludeConnectionId, object message)
     {
-        foreach (var kvp in _connectionService.GetAllConnectionsExcept(excludeConnectionId))
+        foreach (var kvp in GetParticipantConnectionsExcept(excludeConnectionId))
         {
-            if (!_roomService.HasParticipant(kvp.Key))
-                continue;
+            _ = Task.Run(() => TrySendAsync(kvp.Key, kvp.Value, message));
+        }
+    }
 
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await _connectionService.SendIfCurrentAsync(
-                        kvp.Key,
-                        kvp.Value,
-                        cancellationToken => _messageService.SendMessageAsync(kvp.Value, message, cancellationToken));
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"Error broadcasting to {kvp.Key}: {ex.Message}");
-                }
-            });
+    public Task BroadcastToParticipantsAsync(string excludeConnectionId, object message)
+    {
+        return Task.WhenAll(GetParticipantConnectionsExcept(excludeConnectionId)
+            .Select(kvp => TrySendAsync(kvp.Key, kvp.Value, message)));
+    }
+
+    public void BroadcastParticipantLeft(string connectionId, string name, string reason)
+    {
+        BroadcastToParticipants(connectionId, new
+        {
+            type = "participant-left",
+            id = connectionId,
+            reason
+        });
+        Console.WriteLine($"Broadcasted participant-left for {name} (ID: {connectionId}, reason: {reason})");
+    }
+
+    private List<KeyValuePair<string, WebSocket>> GetParticipantConnectionsExcept(string excludeConnectionId)
+    {
+        return _connectionService.GetAllConnectionsExcept(excludeConnectionId)
+            .Where(kvp => _roomService.HasParticipant(kvp.Key))
+            .ToList();
+    }
+
+    private async Task TrySendAsync(string connectionId, WebSocket ws, object message)
+    {
+        try
+        {
+            await _connectionService.SendIfCurrentAsync(
+                connectionId,
+                ws,
+                cancellationToken => _messageService.SendMessageAsync(ws, message, cancellationToken));
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Error broadcasting to {connectionId}: {ex.Message}");
         }
     }
 }

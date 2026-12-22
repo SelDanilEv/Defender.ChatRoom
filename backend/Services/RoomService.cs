@@ -40,6 +40,56 @@ public class RoomService
         }
     }
 
+    public object? BeginDisconnect(string connectionId)
+    {
+        lock (_lockObj)
+        {
+            if (!_participants.TryGetValue(connectionId, out var participant) || participant.DisconnectToken != null)
+            {
+                return null;
+            }
+
+            participant.DisconnectToken = new object();
+            return participant.DisconnectToken;
+        }
+    }
+
+    public Participant? RemoveIfStillDisconnected(string connectionId, object token)
+    {
+        lock (_lockObj)
+        {
+            if (!_participants.TryGetValue(connectionId, out var participant)
+                || !ReferenceEquals(participant.DisconnectToken, token))
+            {
+                return null;
+            }
+
+            _participants.Remove(connectionId);
+            return participant;
+        }
+    }
+
+    public Participant? TryResume(string connectionId, string? name, bool muted)
+    {
+        lock (_lockObj)
+        {
+            if (!_participants.TryGetValue(connectionId, out var participant))
+            {
+                return null;
+            }
+
+            participant.DisconnectToken = null;
+            participant.LastSeen = DateTime.UtcNow;
+            participant.Muted = muted;
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                participant.Name = name;
+            }
+
+            return participant;
+        }
+    }
+
     public void RemoveParticipant(string connectionId)
     {
         lock (_lockObj)

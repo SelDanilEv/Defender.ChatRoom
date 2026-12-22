@@ -8,7 +8,7 @@ namespace Defender.ChatRoom.Services;
 
 public class SignalingService
 {
-    public const int MinimumClientProtocol = 3;
+    public const int MinimumClientProtocol = 4;
     public const string ClientOutdatedErrorCode = "client-outdated";
 
     private readonly RoomService _roomService;
@@ -181,7 +181,7 @@ public class SignalingService
             return;
         }
 
-        await CompleteJoinAsync(connectionId, ws, name, muted);
+        await CompleteJoinAsync(connectionId, ws, data, name, muted);
     }
 
     private async Task HandleJoinResponseAsync(string connectionId, WebSocket ws, JsonElement data)
@@ -238,7 +238,7 @@ public class SignalingService
             _challengeService.RemoveChallenge(connectionId);
         }
 
-        await CompleteJoinAsync(connectionId, ws, name, muted);
+        await CompleteJoinAsync(connectionId, ws, data, name, muted);
     }
 
     private static bool IsSupportedClientProtocol(JsonElement data)
@@ -259,8 +259,15 @@ public class SignalingService
         });
     }
 
-    private async Task CompleteJoinAsync(string connectionId, WebSocket ws, string? name, bool muted)
+    private async Task CompleteJoinAsync(string connectionId, WebSocket ws, JsonElement data, string? name, bool muted)
     {
+        ResumeRequest.LogDropInfo(connectionId, data);
+
+        if (ResumeRequest.IsResume(data) && await TryResumeAsync(connectionId, ws, data, name, muted))
+        {
+            return;
+        }
+
         if (string.IsNullOrWhiteSpace(name))
             name = $"Guest-{Random.Shared.Next(1000, 9999)}";
         
@@ -273,18 +280,46 @@ public class SignalingService
         
         _roomService.AddParticipant(connectionId, name, muted);
 
+        await SendJoinedAsync(connectionId, ws, resumed: false);
+
+        BroadcastParticipantJoined(connectionId, name, muted);
+    }
+
+    private async Task<bool> TryResumeAsync(string connectionId, WebSocket ws, JsonElement data, string? name, bool muted)
+    {
+        var participant = _roomService.TryResume(connectionId, name, muted);
+        if (participant == null)
+        {
+            return false;
+        }
+
+        await _broadcastService.BroadcastToParticipantsAsync(connectionId, new
+        {
+            type = "participant-resumed",
+            id = connectionId,
+            name = participant.Name,
+            muted = participant.Muted,
+            livePeers = ResumeRequest.ReadLivePeers(data)
+        });
+        Console.WriteLine($"Resumed session - ClientId: {connectionId}");
+
+        await SendJoinedAsync(connectionId, ws, resumed: true);
+        return true;
+    }
+
+    private Task SendJoinedAsync(string connectionId, WebSocket ws, bool resumed)
+    {
         var existingParticipants = _roomService.GetAllParticipantsExcept(connectionId)
             .Select(p => new { id = p.Id, name = p.Name, muted = p.Muted })
             .ToList();
 
-        await _messageService.SendMessageAsync(ws, new
+        return _messageService.SendMessageAsync(ws, new
         {
             type = "joined",
             selfId = connectionId,
-            participants = existingParticipants
+            participants = existingParticipants,
+            resumed
         });
-
-        BroadcastParticipantJoined(connectionId, name, muted);
     }
 
     private void HandleLeave(string connectionId)
@@ -518,13 +553,7 @@ public class SignalingService
 
     public void BroadcastParticipantLeft(string connectionId, string name, string reason)
     {
-        _broadcastService.BroadcastToParticipants(connectionId, new
-        {
-            type = "participant-left",
-            id = connectionId,
-            reason
-        });
-        Console.WriteLine($"Broadcasted participant-left for {name} (ID: {connectionId}, reason: {reason})");
+        _broadcastService.BroadcastParticipantLeft(connectionId, name, reason);
     }
 
     private void BroadcastMuteState(string connectionId, bool muted)

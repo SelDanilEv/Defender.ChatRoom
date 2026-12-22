@@ -6,4 +6,5 @@ public class Participant
     public string Name { get; set; } = string.Empty;
     public DateTime LastSeen { get; set; }
     public bool Muted { get; set; } = false;
+    public object? DisconnectToken { get; set; }
 }

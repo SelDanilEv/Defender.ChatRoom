@@ -33,6 +33,7 @@ class Program
         builder.Services.AddSingleton<CryptographyService>();
         builder.Services.AddSingleton<WebSocketMessageService>();
         builder.Services.AddSingleton<BroadcastService>();
+        builder.Services.AddSingleton<DisconnectGraceService>();
         builder.Services.AddScoped<SignalingService>();
         builder.Services.AddScoped<WebSocketHandlerService>();
         builder.Services.AddScoped<RoomResetHandler>();

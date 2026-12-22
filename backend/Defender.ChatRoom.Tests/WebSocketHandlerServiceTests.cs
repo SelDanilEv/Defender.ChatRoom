@@ -68,7 +68,15 @@ public class WebSocketHandlerServiceTests
             broadcastService,
             roomOptions);
 
-        return new WebSocketHandlerService(signalingService, roomService, connectionService, roomOptions, messageService);
+        var disconnectGraceService = new DisconnectGraceService(roomService, broadcastService, roomOptions);
+
+        return new WebSocketHandlerService(
+            signalingService,
+            roomService,
+            connectionService,
+            roomOptions,
+            messageService,
+            disconnectGraceService);
     }
 
     private static (WebSocketHandlerService Sut, RoomService RoomService, WebSocketConnectionService ConnectionService) CreateSutWithServices(
@@ -82,7 +90,7 @@ public class WebSocketHandlerServiceTests
 
     private static string CreateJoinPayload(int byteLength)
     {
-        const string prefix = "{\"type\":\"join\",\"name\":\"Alice\",\"muted\":false,\"protocol\":3,\"padding\":\"";
+        const string prefix = "{\"type\":\"join\",\"name\":\"Alice\",\"muted\":false,\"protocol\":4,\"padding\":\"";
         const string suffix = "\"}";
         var paddingLength = byteLength - Encoding.UTF8.GetByteCount(prefix) - Encoding.UTF8.GetByteCount(suffix);
         Assert.True(paddingLength >= 0);
@@ -98,7 +106,7 @@ public class WebSocketHandlerServiceTests
         var ws = new FakeWebSocket();
         connectionService.AddConnection("conn1", ws);
         ws.EnqueueTextFrame("{\"type\":\"join\",\"name\":", endOfMessage: false);
-        ws.EnqueueTextFrame("\"Alice\",\"muted\":false,\"protocol\":3}", endOfMessage: true);
+        ws.EnqueueTextFrame("\"Alice\",\"muted\":false,\"protocol\":4}", endOfMessage: true);
         ws.EnqueueCloseFrame();
 
         await sut.HandleWebSocketAsync("conn1", ws);
@@ -258,7 +266,7 @@ public class WebSocketHandlerServiceTests
 
         Assert.Equal((WebSocketCloseStatus)4001, ws.CapturedCloseStatus);
         Assert.Null(connectionService.GetConnection("conn1"));
-        Assert.Null(roomService.GetParticipant("conn1"));
+        Assert.NotNull(roomService.GetParticipant("conn1"));
     }
 
     [Fact]
@@ -272,7 +280,7 @@ public class WebSocketHandlerServiceTests
         await sut.CloseReplacedConnectionAsync("conn1", ws, CancellationToken.None);
 
         Assert.Null(connectionService.GetConnection("conn1"));
-        Assert.Null(roomService.GetParticipant("conn1"));
+        Assert.NotNull(roomService.GetParticipant("conn1"));
     }
 
     [Fact]
@@ -295,7 +303,7 @@ public class WebSocketHandlerServiceTests
 
         Assert.True(ws.CloseCanceled.Task.IsCompleted);
         Assert.Null(connectionService.GetConnection("conn1"));
-        Assert.Null(roomService.GetParticipant("conn1"));
+        Assert.NotNull(roomService.GetParticipant("conn1"));
     }
 
     [Fact]
@@ -319,7 +327,7 @@ public class WebSocketHandlerServiceTests
     }
 
     [Fact]
-    public void CleanupConnection_WithCurrentSocket_RemovesConnectionAndParticipant()
+    public async Task CleanupConnection_WithCurrentSocket_RemovesConnectionAndParticipant()
     {
         var connectionService = new WebSocketConnectionService();
         var roomService = new RoomService();
@@ -328,6 +336,9 @@ public class WebSocketHandlerServiceTests
         var ws = new FakeWebSocket();
         connectionService.AddConnection("conn1", ws);
         roomService.AddParticipant("conn1", "Alice", false);
+
+        ws.EnqueueCloseFrame();
+        await ws.ReceiveAsync(new ArraySegment<byte>(new byte[1]), CancellationToken.None);
 
         sut.CleanupConnection("conn1", ws);
 

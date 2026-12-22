@@ -13,6 +13,7 @@
 - Keep signaling message contracts backward compatible unless explicitly changing both frontend and backend together.
 - Favor small, explicit service methods in `Services/` over large procedural blocks.
 - Keep logs structured and include `ClientId` for connection lifecycle events.
+- An abrupt connection loss keeps the participant for `Room__DisconnectGraceSeconds` (default 45). Close status 1000/1001, `leave`, inactivity kick and room reset remove at once.
 
 ## Safety Checks Before Commit
 - Build passes for solution.
