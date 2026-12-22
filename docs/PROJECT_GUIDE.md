@@ -126,8 +126,9 @@ Defender.ChatRoom/
 
 **WebSocket connection flow:**
 1. Accept WebSocket; get or generate `clientId` from query.
-2. If an existing connection has the same `clientId`, close it and identity-aware cleanup runs for
-   that exact socket.
+2. If an existing connection has the same `clientId`, the newest connection wins:
+   `CloseReplacedConnectionAsync` closes the old socket with status `4001` (bounded timeout) and runs
+   identity-aware cleanup for that exact socket.
 3. Add the new socket to `WebSocketConnectionService`.
 4. Send `challenge` if `Room.Passphrase` is set.
 5. Run `WebSocketHandlerService.HandleWebSocketAsync(clientId, socket)`.
@@ -263,6 +264,9 @@ Error responses: `{ type: "error", message: "..." }` for invalid JSON, missing t
   the room join flow receives `joined` and calls `acknowledgeRejoin()`. `terminalIssue$` emits once after
   exhaustion. Explicit disconnect cancels timers and suppresses stale socket events through a generation
   guard.
+- **Replaced session**: close code `4001` (`SESSION_REPLACED_CLOSE_CODE`) means another tab with the
+  same client ID connected. The session stops for good without reconnecting, `terminalIssue$` emits
+  `room.openedInAnotherTab`, and `RoomComponent` returns to the welcome page.
 - **Connection quality**: opens reset quality to `good`; transport errors set quality to `poor`.
 - **Message queue**: up to 100 messages when disconnected; bounded flush runs after socket open and
   rejoin state remains explicit.
@@ -495,7 +499,7 @@ constants together when a client-side signaling fix must not coexist with older 
 - **No user accounts**: Optional passphrase only.
 - **Audio only**: No video, screen share, or chat.
 - **HTTP on localhost**: getUserMedia works over HTTP on localhost; HTTPS needed for non-localhost.
-- **ClientId reuse**: Same clientId reconnecting replaces existing connection (reconnect-from-another-tab flow).
+- **ClientId reuse**: One connection per clientId (shared by all tabs of a browser). The newest wins; the replaced socket is closed with `4001` and that tab does not reconnect.
 - **Offerer by ID**: Deterministic offerer selection avoids duplicate offers.
 - **TURN for restrictive networks**: Default is dual STUN. For corporate/symmetric NAT, set `window.__TURN_CONFIG__ = [{ urls: 'turn:host:port', username: '...', credential: '...' }]` before app loads.
 

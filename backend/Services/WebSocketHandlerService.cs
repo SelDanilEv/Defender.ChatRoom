@@ -7,6 +7,7 @@ namespace Defender.ChatRoom.Services;
 
 public class WebSocketHandlerService
 {
+    public const WebSocketCloseStatus ReplacedConnectionCloseStatus = (WebSocketCloseStatus)4001;
     private const int MaxMessageBytes = 64 * 1024;
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
@@ -215,6 +216,27 @@ public class WebSocketHandlerService
                     ReceivedWebSocketMessageKind.Text,
                     StrictUtf8.GetString(messageBytes));
             }
+        }
+    }
+
+    public async Task CloseReplacedConnectionAsync(string clientId, WebSocket replacedConnection, CancellationToken cancellationToken)
+    {
+        Console.WriteLine($"Replacing existing connection for client ID: {clientId}");
+        try
+        {
+            using var replacementCancellation = _messageService.CreateBoundedCancellationTokenSource(cancellationToken);
+            await replacedConnection.CloseAsync(
+                ReplacedConnectionCloseStatus,
+                "Replaced by new connection",
+                replacementCancellation.Token);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC] Error closing existing connection - ClientId: {clientId}, Error: {ex.Message}");
+        }
+        finally
+        {
+            CleanupConnection(clientId, replacedConnection);
         }
     }
 

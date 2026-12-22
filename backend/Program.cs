@@ -63,7 +63,6 @@ class Program
             var signalingService = context.RequestServices.GetRequiredService<SignalingService>();
             var handlerService = context.RequestServices.GetRequiredService<WebSocketHandlerService>();
             var roomService = context.RequestServices.GetRequiredService<RoomService>();
-            var messageService = context.RequestServices.GetRequiredService<WebSocketMessageService>();
 
             var clientId = context.Request.Query["clientId"].ToString();
             if (string.IsNullOrEmpty(clientId))
@@ -74,23 +73,7 @@ class Program
             var existingConnection = connectionService.GetConnection(clientId);
             if (existingConnection != null && existingConnection.State == WebSocketState.Open)
             {
-                Console.WriteLine($"Replacing existing connection for client ID: {clientId}");
-                try
-                {
-                    using var replacementCancellation = messageService.CreateBoundedCancellationTokenSource(context.RequestAborted);
-                    await existingConnection.CloseAsync(
-                        WebSocketCloseStatus.NormalClosure,
-                        "Replaced by new connection",
-                        replacementCancellation.Token);
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"[{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} UTC] Error closing existing connection - ClientId: {clientId}, Error: {ex.Message}");
-                }
-                finally
-                {
-                    handlerService.CleanupConnection(clientId, existingConnection);
-                }
+                await handlerService.CloseReplacedConnectionAsync(clientId, existingConnection, context.RequestAborted);
             }
 
             var remoteIp = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";

@@ -82,7 +82,7 @@ public class WebSocketHandlerServiceTests
 
     private static string CreateJoinPayload(int byteLength)
     {
-        const string prefix = "{\"type\":\"join\",\"name\":\"Alice\",\"muted\":false,\"protocol\":2,\"padding\":\"";
+        const string prefix = "{\"type\":\"join\",\"name\":\"Alice\",\"muted\":false,\"protocol\":3,\"padding\":\"";
         const string suffix = "\"}";
         var paddingLength = byteLength - Encoding.UTF8.GetByteCount(prefix) - Encoding.UTF8.GetByteCount(suffix);
         Assert.True(paddingLength >= 0);
@@ -98,7 +98,7 @@ public class WebSocketHandlerServiceTests
         var ws = new FakeWebSocket();
         connectionService.AddConnection("conn1", ws);
         ws.EnqueueTextFrame("{\"type\":\"join\",\"name\":", endOfMessage: false);
-        ws.EnqueueTextFrame("\"Alice\",\"muted\":false,\"protocol\":2}", endOfMessage: true);
+        ws.EnqueueTextFrame("\"Alice\",\"muted\":false,\"protocol\":3}", endOfMessage: true);
         ws.EnqueueCloseFrame();
 
         await sut.HandleWebSocketAsync("conn1", ws);
@@ -235,6 +235,67 @@ public class WebSocketHandlerServiceTests
         Assert.True(ws.SendCanceled.Task.IsCompleted);
         Assert.True(ws.CloseStarted.Task.IsCompleted);
         Assert.True(ws.CloseCanceled.Task.IsCompleted);
+    }
+
+    private sealed class ThrowingCloseWebSocket : FakeWebSocket
+    {
+        public override Task CloseAsync(
+            WebSocketCloseStatus closeStatus,
+            string? statusDescription,
+            CancellationToken cancellationToken)
+            => Task.FromException(new WebSocketException("close failed"));
+    }
+
+    [Fact]
+    public async Task CloseReplacedConnectionAsync_ClosesOldSocketWithReplacedStatus()
+    {
+        var (sut, roomService, connectionService) = CreateSutWithServices();
+        var ws = new FakeWebSocket();
+        connectionService.AddConnection("conn1", ws);
+        roomService.AddParticipant("conn1", "Alice", false);
+
+        await sut.CloseReplacedConnectionAsync("conn1", ws, CancellationToken.None);
+
+        Assert.Equal((WebSocketCloseStatus)4001, ws.CapturedCloseStatus);
+        Assert.Null(connectionService.GetConnection("conn1"));
+        Assert.Null(roomService.GetParticipant("conn1"));
+    }
+
+    [Fact]
+    public async Task CloseReplacedConnectionAsync_WhenCloseThrows_StillCleansUp()
+    {
+        var (sut, roomService, connectionService) = CreateSutWithServices();
+        var ws = new ThrowingCloseWebSocket();
+        connectionService.AddConnection("conn1", ws);
+        roomService.AddParticipant("conn1", "Alice", false);
+
+        await sut.CloseReplacedConnectionAsync("conn1", ws, CancellationToken.None);
+
+        Assert.Null(connectionService.GetConnection("conn1"));
+        Assert.Null(roomService.GetParticipant("conn1"));
+    }
+
+    [Fact]
+    public async Task CloseReplacedConnectionAsync_WhenCloseNeverCompletes_TimesOutAndCleansUp()
+    {
+        var (sut, roomService, connectionService) = CreateSutWithServices();
+        var ws = new NeverCompletingWebSocket();
+        connectionService.AddConnection("conn1", ws);
+        roomService.AddParticipant("conn1", "Alice", false);
+
+        try
+        {
+            await sut.CloseReplacedConnectionAsync("conn1", ws, CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            ws.ReleaseAll();
+        }
+
+        Assert.True(ws.CloseCanceled.Task.IsCompleted);
+        Assert.Null(connectionService.GetConnection("conn1"));
+        Assert.Null(roomService.GetParticipant("conn1"));
     }
 
     [Fact]

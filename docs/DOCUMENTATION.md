@@ -151,6 +151,7 @@ flowchart TB
 ```
 
 - **Entry**: `Program.cs` maps `/ws` (WebSocket) and `/reset` (HTTP). Optional `clientId` in query; otherwise server generates a GUID.
+- **One connection per client ID**: tabs of one browser share `clientId`. A new connection closes the old socket with status `4001`; that tab stops without reconnecting and shows that the room was opened in another tab. Other close codes still reconnect.
 - **Per connection**: Add to `WebSocketConnectionService`, send challenge if passphrase is configured, then run `WebSocketHandlerService` (receive loop, heartbeat, inactivity). On close/error, `CleanupConnection` removes from `RoomService` and broadcasts `participant-left`.
 - **Signaling**: All JSON message types (`join`, `join-response`, `leave`, `heartbeat`, `mute`, `offer`, `answer`, `ice`) are handled in `SignalingService`; room state in `RoomService`, forwarding to specific clients via `WebSocketConnectionService`.
 

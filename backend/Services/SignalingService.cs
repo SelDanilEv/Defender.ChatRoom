@@ -8,7 +8,7 @@ namespace Defender.ChatRoom.Services;
 
 public class SignalingService
 {
-    public const int MinimumClientProtocol = 2;
+    public const int MinimumClientProtocol = 3;
     public const string ClientOutdatedErrorCode = "client-outdated";
 
     private readonly RoomService _roomService;
